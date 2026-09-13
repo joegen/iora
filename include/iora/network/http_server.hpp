@@ -844,6 +844,25 @@ protected:
     _upgradedSessions.erase(sid);
   }
 
+  /// \brief 2026-09-12-2 (P11): move out the HTTP-leftover bytes trailing the
+  /// Upgrade request (WS frames pipelined in the same TCP segment — the
+  /// stream-earliest post-handshake bytes), for the WebSocket subclass to splice
+  /// into the FRONT of its window buffer in stream order. One _sessionMutex
+  /// section; returns empty if none. Replaces the post-101 caller-side leftover
+  /// drain so the leftover is not double-processed.
+  std::string takeUpgradeLeftover(SessionId sid)
+  {
+    std::lock_guard<std::mutex> lock(_sessionMutex);
+    auto it = _sessionInfo.find(sid);
+    if (it == _sessionInfo.end() || it->second.buffer.empty())
+    {
+      return std::string();
+    }
+    std::string out = std::move(it->second.buffer);
+    it->second.buffer.clear();
+    return out;
+  }
+
   /// \brief 2026-09-11-23 (CORE) test-only rendezvous seam. Invoked on the I/O
   /// thread at the end of the transport onClose handler for EVERY closed session
   /// (upgraded or not), after the _sessionMutex teardown. No-op in production.
@@ -1466,6 +1485,7 @@ protected:
                 std::string responseData = httpUpgradeRes.toWireFormat();
                 auto sharedResponseData = std::make_shared<std::string>(std::move(responseData));
 
+                bool handshakeSent = false;
                 {
                   std::lock_guard<std::mutex> lock(_mutex);
                   if (_transport && !_shutdown)
@@ -1475,34 +1495,22 @@ protected:
                                           {
                                             // Response sent; connection remains open for upgraded protocol
                                           });
+                    handshakeSent = true;
                   }
                 }
-                // Buffer-drain: feed any remaining bytes from session buffer to
-                // the upgraded protocol handler (e.g., WebSocket frame parser) —
-                // the client may have sent WebSocket frames in the same TCP
-                // segment. Only on a SUCCESSFUL switch (101): on an upgrade
-                // REJECTION (400/403/426) no protocol was switched, so draining
-                // would feed pipelined bytes to onUpgradedData which drops them
-                // (no _sessions entry) — leave them in the buffer for normal HTTP
-                // processing instead (2026-09-11-23 web LOW).
+                // 2026-09-12-2 (P15): on a SUCCESSFUL switch (101), notify the
+                // protocol handler that the 101 has been enqueued — AFTER the
+                // _mutex scope above releases (H-D: the override takes _wsMutex, so
+                // calling under _mutex would invert the lock order). The override
+                // flushes frames it queued before the handshake response and drains
+                // any in-window inbound bytes. The same-segment HTTP leftover is
+                // spliced into the front of the WS window buffer inside
+                // onUpgradeRequest (P11), so no separate caller-side leftover drain
+                // is needed. On an upgrade REJECTION (400/403/426) no protocol was
+                // switched, so nothing is notified.
                 if (upgradeRes.status == 101)
                 {
-                  std::string remaining;
-                  {
-                    std::lock_guard<std::mutex> lock(_sessionMutex);
-                    auto it = _sessionInfo.find(sid);
-                    if (it != _sessionInfo.end() && !it->second.buffer.empty())
-                    {
-                      remaining = std::move(it->second.buffer);
-                      it->second.buffer.clear();
-                    }
-                  }
-                  if (!remaining.empty())
-                  {
-                    onUpgradedData(sid,
-                      reinterpret_cast<const std::uint8_t*>(remaining.data()),
-                      remaining.size());
-                  }
+                  onHandshakeResponseSent(sid, handshakeSent);
                 }
               }
               return; // Skip normal route dispatch
@@ -2355,6 +2363,16 @@ protected:
   /// \return true if the upgrade was handled (response will be sent, normal routing skipped),
   ///         false to continue with normal route dispatch
   virtual bool onUpgradeRequest(SessionId sid, const Request& req, Response& res) { return false; }
+
+  /// \brief 2026-09-12-2 (P15): invoked by the upgrade caller AFTER the 101
+  /// Switching Protocols response has been enqueued (or skipped) and AFTER the
+  /// _mutex send scope has been released — never inside it (an override takes
+  /// _wsMutex, so calling under _mutex would invert the _wsMutex->_mutex order =
+  /// deadlock, H-D). `sent` is true iff the 101 was actually enqueued (false on the
+  /// shutdown-race path where _transport/!_shutdown guarded it out). The
+  /// WebSocketServer override flushes its outbound queue (frames queued before the
+  /// handshake response) and performs any deferred teardown. No-op by default.
+  virtual void onHandshakeResponseSent(SessionId sid, bool sent) { (void)sid; (void)sent; }
 
   // RD-17: grant the SSE machinery access to the protected SSE primitives
   // (sendRawForSse / markSessionUpgraded / closeSession) and the private
