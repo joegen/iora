@@ -376,7 +376,7 @@ protected:
             // combined with a small _maxFrameSize cannot exceed the window budget.
             // cpp17-L2: clear the oversized buffer even if deferredError was already
             // latched, so no bytes linger past the cap.
-            if (it->second.buffer.size() > _maxFrameSize + 14)
+            if (it->second.buffer.size() > _maxFrameSize + kMaxFrameHeaderBytes)
             {
               if (!it->second.deferredError)
               {
@@ -447,70 +447,70 @@ protected:
       // down, suppress the 101, and return — never rethrow past the commit.
       try
       {
-      // D3: an in-window inbound-buffer overflow (H5) fires 1009 AFTER onConnect.
-      if (wantError)
-      {
-        failWithClose(sid, errCode, "flow control");
-        terminalAlready = true;
-      }
-
-      // HIGH-1: a transport FIN latched deferredClose, but bytes that arrived AFTER
-      // the bounded snapshot moved its buffer out may hold a graceful CLOSE(1000).
-      // Decode them BEFORE the dead-transport verdict so the correct code wins the
-      // claim (the drain holds the parsing latch, so the deferred 1006 loses).
-      if (!alive && !terminalAlready && bufferPending)
-      {
-        drainResidual(sid);
-        std::lock_guard<std::mutex> lock(_wsMutex);
-        auto it = _sessions.find(sid);
-        if (it == _sessions.end())
+        // D3: an in-window inbound-buffer overflow (H5) fires 1009 AFTER onConnect.
+        if (wantError)
         {
-          alive = false;
+          failWithClose(sid, errCode, "flow control");
           terminalAlready = true;
         }
-        else
-        {
-          alive = !it->second.deferredClose;
-          terminalAlready = it->second.terminalFired;
-        }
-      }
 
-      if (!alive)
-      {
-        // Transport dead (deferredClose) -> P7 v1: suppress the 101 (the peer is
-        // gone). No flush is coming, so mark handshakeResponseSent=true ("treat as
-        // flushed") — then fireTerminalOnce erases immediately (no pendingTeardown
-        // strand). Fire the STORED close code/reason (TS-3: a going-away 1001
-        // deferred in-window must surface 1001, not a flattened 1006) if no terminal
-        // fired yet.
-        bool needFire = false;
-        std::uint16_t closeCode = 1006;
-        std::string closeReason = "abnormal closure";
+        // HIGH-1: a transport FIN latched deferredClose, but bytes that arrived AFTER
+        // the bounded snapshot moved its buffer out may hold a graceful CLOSE(1000).
+        // Decode them BEFORE the dead-transport verdict so the correct code wins the
+        // claim (the drain holds the parsing latch, so the deferred 1006 loses).
+        if (!alive && !terminalAlready && bufferPending)
         {
+          drainResidual(sid);
           std::lock_guard<std::mutex> lock(_wsMutex);
           auto it = _sessions.find(sid);
-          if (it != _sessions.end())
+          if (it == _sessions.end())
           {
-            it->second.handshakeResponseSent = true;
-            if (!it->second.terminalFired && it->second.deferredClose)
-            {
-              needFire = true;
-              closeCode = it->second.deferredCloseCode;
-              closeReason = it->second.deferredCloseReason;
-            }
+            alive = false;
+            terminalAlready = true;
+          }
+          else
+          {
+            alive = !it->second.deferredClose;
+            terminalAlready = it->second.terminalFired;
           }
         }
-        if (needFire)
+
+        if (!alive)
         {
-          fireTerminalOnce(sid, TermChannel::Close, closeCode, closeReason);
+          // Transport dead (deferredClose) -> P7 v1: suppress the 101 (the peer is
+          // gone). No flush is coming, so mark handshakeResponseSent=true ("treat as
+          // flushed") — then fireTerminalOnce erases immediately (no pendingTeardown
+          // strand). Fire the STORED close code/reason (TS-3: a going-away 1001
+          // deferred in-window must surface 1001, not a flattened 1006) if no terminal
+          // fired yet.
+          bool needFire = false;
+          std::uint16_t closeCode = 1006;
+          std::string closeReason = "abnormal closure";
+          {
+            std::lock_guard<std::mutex> lock(_wsMutex);
+            auto it = _sessions.find(sid);
+            if (it != _sessions.end())
+            {
+              it->second.handshakeResponseSent = true;
+              if (!it->second.terminalFired && it->second.deferredClose)
+              {
+                needFire = true;
+                closeCode = it->second.deferredCloseCode;
+                closeReason = it->second.deferredCloseReason;
+              }
+            }
+          }
+          if (needFire)
+          {
+            fireTerminalOnce(sid, TermChannel::Close, closeCode, closeReason);
+          }
+          tearDownNow(sid);
+          res._suppressSend = true;
+          return true;
         }
-        tearDownNow(sid);
-        res._suppressSend = true;
-        return true;
-      }
-      // Alive -> P7 v2: the caller sends the 101, then onHandshakeResponseSent
-      // flushes the outbound queue (any app sends + a queued CLOSE echo) and, if a
-      // terminal was deferred, tears down (wire order 101 -> echo -> FIN).
+        // Alive -> P7 v2: the caller sends the 101, then onHandshakeResponseSent
+        // flushes the outbound queue (any app sends + a queued CLOSE echo) and, if a
+        // terminal was deferred, tears down (wire order 101 -> echo -> FIN).
       }
       catch (...)
       {
@@ -590,7 +590,7 @@ protected:
         // a 14-byte masked header). On overflow, latch a 1009 the pool worker fires
         // AFTER onConnect (D3) — never fire _onError from the I/O thread here (that
         // would precede onConnect).
-        if (s.buffer.size() > _maxFrameSize + 14)
+        if (s.buffer.size() > _maxFrameSize + kMaxFrameHeaderBytes)
         {
           if (!s.deferredError)
           {
@@ -747,7 +747,11 @@ protected:
       catch (...)
       {
       }
-      return; // guard (active) clears the parsing latch
+      // TS-L2: the buffer is intentionally left as-is here — terminalFired now gates
+      // out any further parse/dispatch, and the entry (with its buffer) is freed by
+      // the teardown fireTerminalOnce arranged. The guard (active) clears the parsing
+      // latch on return.
+      return;
     }
 
     if (cleanCompletion)
@@ -977,16 +981,16 @@ private:
   /// \brief 2026-09-12-2 (DATA-PLANE): terminal channel for fireTerminalOnce.
   enum class TermChannel { Close, Error };
 
-  /// \brief 2026-09-12-2 (SIMP): the drain has released and the session is settled,
-  /// so an external deferred terminal may fire directly. While NOT quiescent (a drain
-  /// holds the parsing latch, or bytes remain to decode, or onConnect is not yet
-  /// delivered), an external terminal source (transport close, owed close, commit
-  /// verdict) must DEFER and let the active drainer be the sole terminal source (C1).
-  /// (terminalFired is included so a settled-but-already-terminated session is not
-  /// re-fired.)
+  /// \brief 2026-09-12-2 (SIMP): the drainer has SETTLED (no active drain), so a
+  /// deferred terminal may fire now. C4-1: this keys on `!parsing` (a positive signal
+  /// that no drainer is running), NOT on `buffer.empty()`. Keying on the buffer would
+  /// strand a deferred close forever when an INCOMPLETE frame sits at rest
+  /// (parsing==false) and the transport then dies — no drainer would ever run to
+  /// resolve it. At rest a non-empty buffer is a guaranteed-incomplete frame (the
+  /// drain consumes every complete frame), safe to discard on transport death.
   static bool isQuiescent(const WsSessionState &s) noexcept
   {
-    return s.connectDelivered && !s.terminalFired && !s.parsing && s.buffer.empty();
+    return s.connectDelivered && !s.terminalFired && !s.parsing;
   }
 
   // 2026-09-12-2 (D8/M5): bounds on the pre-101 outbound queue. The queue is fed
@@ -995,6 +999,10 @@ private:
   // handshake window amplifies into millions of queued frames. On overflow the
   // gate latches a deferred 1009 (never a silent drop). 8 MiB / 8192 frames is
   // ample for any legitimate onConnect burst while bounding the amplification.
+  // 2026-09-12-2 (TS-L1): the largest masked frame header (2 base + 8 extended-length
+  // + 4 mask key). The handshake-window buffer holds unparsed bytes, so its cap is
+  // maxFrameSize (largest legal payload) + this header, admitting exactly one max frame.
+  static constexpr std::size_t kMaxFrameHeaderBytes = 14u;
   static constexpr std::size_t kMaxOutboundQueueBytes = 8u * 1024u * 1024u;
   static constexpr std::size_t kMaxOutboundQueueFrames = 8192u;
 
@@ -1204,16 +1212,20 @@ private:
         {
           return; // a terminal (inbound CLOSE / protocol error) already fired — nothing owed
         }
-        // DEFER unless the session is quiescent, OR a higher-precedence deferredError
-        // (1009) is pending (TS-2 — a transport 1006 must not preempt the 1009).
-        // Deferring while a drain runs / bytes remain makes the DRAINER the sole
-        // terminal source (C1): an in-window/residual message delivered outside
-        // _wsMutex by the drainer cannot be reordered after this transport terminal,
-        // and a decoded graceful CLOSE(1000) in the buffer still wins over this 1006
-        // (H-A, M2). The drainer / commit / resolver fires this deferred close when
-        // the session settles (resolvePendingTerminal). !connectDelivered defers to
-        // the commit.
-        if (!isQuiescent(it->second) || it->second.deferredError)
+        // DEFER only when a resolver is GUARANTEED to run and fire this close (C4-1):
+        //  - !connectDelivered  -> the upgrade commit drains + resolves;
+        //  - parsing            -> an active drainer will resolve at its completion;
+        //  - deferredError      -> the 1009 resolver (commit / resolvePendingTerminal)
+        //    fires first (TS-2: a transport 1006 must not preempt the 1009);
+        //  - (!handshakeResponseSent && buffer non-empty) -> the pre-flush
+        //    onHandshakeResponseSent->drainResidual is still coming; deferring lets a
+        //    buffered graceful CLOSE(1000) win over this 1006 (H-A) before the flush.
+        // Otherwise (steady state, no drainer coming, possibly an INCOMPLETE frame at
+        // rest) FIRE NOW — deferring on a resting non-empty buffer would strand this
+        // close forever (no future drainer once the transport is gone).
+        if (!it->second.connectDelivered || it->second.parsing ||
+            it->second.deferredError ||
+            (!it->second.handshakeResponseSent && !it->second.buffer.empty()))
         {
           if (!it->second.deferredClose)
           {

@@ -1039,3 +1039,42 @@ TEST_CASE("WS data-plane: outbound flood > 2x cap -> wire ends in CLOSE(1009), n
   ::close(fd);
   server.stop();
 }
+
+// ── Steps-4-8 round-4 fold addition ──────────────────────────────────────────────
+
+// C4-1: a steady-state PARTIAL frame (an incomplete frame at rest) followed by an
+// abrupt transport close WITHOUT completing the frame must still fire onClose(1006)
+// exactly once and leak no session — the deferred close must not strand on the
+// at-rest buffered partial (deferOrFireClose keys on parsing/handshake, not buffer).
+TEST_CASE("WS data-plane: partial frame then abrupt close -> onClose(1006), no leak",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  std::string resp = readAvail(fd, 2000ms);
+  REQUIRE(resp.find("HTTP/1.1 101") != std::string::npos);
+  REQUIRE(waitFor([&] { return log.connects.load() >= 1; }));
+
+  auto full = maskedFrame(WebSocketFrame::makeText("neverfinished"));
+  ::send(fd, full.data(), 3, 0); // 3-byte PARTIAL frame, never completed
+  std::this_thread::sleep_for(120ms);
+  REQUIRE(log.messages.load() == 0); // incomplete: not delivered
+  ::close(fd);                       // abrupt transport close (FIN) with the frame still partial
+
+  REQUIRE(waitFor([&] { return log.closes.load() >= 1; }));
+  std::this_thread::sleep_for(150ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect");
+  REQUIRE(ev[1] == "close:1006"); // fired, not stranded
+  REQUIRE(log.closes.load() == 1);
+  REQUIRE(waitFor([&] { return server.wsSessions() == 0; }, 2000ms)); // no _sessions leak
+  server.stop();
+}
