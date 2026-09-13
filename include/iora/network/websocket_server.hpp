@@ -363,6 +363,15 @@ protected:
             std::vector<std::uint8_t> spliced(leftover.begin(), leftover.end());
             spliced.insert(spliced.end(), it->second.buffer.begin(), it->second.buffer.end());
             it->second.buffer = std::move(spliced);
+            // WEB-L2: the splice bypasses the per-append H5 cap; re-check it here so
+            // a large same-segment leftover (bounded by the HTTP MAX_BUFFER_SIZE)
+            // combined with a small _maxFrameSize cannot exceed the window budget.
+            if (it->second.buffer.size() > _maxFrameSize + 14 && !it->second.deferredError)
+            {
+              it->second.deferredError = true;
+              it->second.deferredErrorCode = 1009;
+              it->second.buffer.clear();
+            }
           }
         }
       }
@@ -416,8 +425,7 @@ protected:
       // D3: an in-window inbound-buffer overflow (H5) fires 1009 AFTER onConnect.
       if (wantError)
       {
-        emitOrQueue(sid, WebSocketFrame::makeClose(errCode, "").serialize(false), true);
-        fireTerminalOnce(sid, TermChannel::Error, errCode, "message too big");
+        failWithClose(sid, errCode, "message too big");
         terminalAlready = true;
       }
 
@@ -472,7 +480,10 @@ protected:
       auto &s = it->second;
       // D1: once a terminal has been signaled, drop all further inbound bytes —
       // never deliver onMessage/onClose/onError after the terminal (app UAF guard).
-      if (s.terminalFired)
+      // WEB-M1: an in-window overflow latches deferredError (a 1009 verdict fired
+      // post-onConnect); drop all further inbound too, so a post-overflow frame
+      // (e.g. a peer-supplied CLOSE(1000)) cannot be parsed and MASK the 1009.
+      if (s.terminalFired || s.deferredError)
       {
         return;
       }
@@ -534,96 +545,183 @@ protected:
       }
     } guard{this, sid};
 
-    while (true)
+    bool cleanCompletion = false; // drained fully, session alive, no terminal fired
+    // H3/M2 (WS-C1): the ENTIRE drain is contained. The inner per-frame try/catch
+    // (below) handles parse/dispatch throws; this OUTER catch handles a throw in the
+    // lock-tail (the remainder-prepend allocation) so a std::bad_alloc can NEVER
+    // escape into the transport I/O loop (fatal to all sessions) nor unwind through
+    // onUpgradeRequest (which would abort with onConnect fired but no terminal).
+    try
     {
-      std::size_t offset = 0;
-      bool terminated = false;
-      while (offset < localBuffer.size())
+      while (true)
       {
-        try
+        std::size_t offset = 0;
+        bool terminated = false;
+        while (offset < localBuffer.size())
         {
-          core::BufferView view(localBuffer.data() + offset, localBuffer.size() - offset);
-          std::size_t consumed = 0;
-          WsParseError perr;
-          auto frame = WebSocketFrame::parse(view, consumed, _maxFrameSize, &perr);
-          if (!frame)
+          try
           {
-            if (perr.isError)
+            core::BufferView view(localBuffer.data() + offset, localBuffer.size() - offset);
+            std::size_t consumed = 0;
+            WsParseError perr;
+            auto frame = WebSocketFrame::parse(view, consumed, _maxFrameSize, &perr);
+            if (!frame)
             {
-              // Protocol error: queue the CLOSE (gated) then fire the terminal via
-              // the claim. _onError is this session's terminal channel (:72-77).
-              emitOrQueue(sid, WebSocketFrame::makeClose(perr.closeCode, "").serialize(false), true);
-              fireTerminalOnce(sid, TermChannel::Error, perr.closeCode,
-                               "protocol error: frame rejected");
-              terminated = true;
+              if (perr.isError)
+              {
+                // Protocol error: queue the CLOSE (gated) then fire the terminal via
+                // the claim. _onError is this session's terminal channel (:72-77).
+                failWithClose(sid, perr.closeCode, "protocol error: frame rejected");
+                terminated = true;
+              }
+              break; // need more bytes, or terminated
             }
-            break; // need more bytes, or terminated
+            offset += consumed;
+            if (handleFrame(sid, *frame))
+            {
+              terminated = true;
+              break;
+            }
           }
-          offset += consumed;
-          if (handleFrame(sid, *frame))
+          catch (...)
           {
+            // WS-C1: the recovery itself allocates and can throw; wrap it so nothing
+            // escapes. Fire a defined terminal (TS-5).
+            try
+            {
+              failWithClose(sid, 1009, "internal error");
+            }
+            catch (...)
+            {
+            }
             terminated = true;
             break;
           }
         }
-        catch (...)
-        {
-          // WS-C1: the recovery itself allocates and can throw; wrap it so nothing
-          // escapes into the I/O thread. Fire a defined terminal (TS-5).
-          try
-          {
-            emitOrQueue(sid, WebSocketFrame::makeClose(1009, "").serialize(false), true);
-            fireTerminalOnce(sid, TermChannel::Error, 1009, "internal error");
-          }
-          catch (...)
-          {
-          }
-          terminated = true;
-          break;
-        }
-      }
 
+        std::lock_guard<std::mutex> lock(_wsMutex);
+        auto it = _sessions.find(sid);
+        if (it == _sessions.end())
+        {
+          guard.active = false; // erased by teardown; nothing to clear
+          return;
+        }
+        if (terminated || it->second.terminalFired)
+        {
+          // D1: a terminal was signaled — drop the remainder, never parse past it.
+          it->second.buffer.clear();
+          it->second.parsing = false;
+          guard.active = false;
+          return;
+        }
+        // Prepend the unconsumed remainder BEFORE bytes that accrued during the
+        // parse (stream order), matching the pre-v3 behavior.
+        if (offset < localBuffer.size())
+        {
+          std::vector<std::uint8_t> remainder(localBuffer.begin() + offset, localBuffer.end());
+          remainder.insert(remainder.end(), it->second.buffer.begin(), it->second.buffer.end());
+          it->second.buffer = std::move(remainder);
+        }
+        if (!loop || it->second.buffer.empty())
+        {
+          it->second.parsing = false;
+          guard.active = false;
+          cleanCompletion = true;
+          break; // exit and resolve any deferred terminal OUTSIDE the lock
+        }
+        localBuffer = std::move(it->second.buffer);
+        it->second.buffer.clear();
+      }
+    }
+    catch (...)
+    {
+      try
+      {
+        fireTerminalOnce(sid, TermChannel::Error, 1011, "internal error");
+      }
+      catch (...)
+      {
+      }
+      return; // guard (active) clears the parsing latch
+    }
+
+    if (cleanCompletion)
+    {
+      // C1/M2/H1: fire any terminal a transport close / overflow DEFERRED while this
+      // drain held the parsing latch (connectDelivered==true only; the window case
+      // is resolved by the onUpgradeRequest commit). This is what makes the drainer
+      // the sole terminal source for the duration of a drain.
+      resolvePendingTerminal(sid);
+    }
+  }
+
+  /// \brief 2026-09-12-2: queue a CLOSE(code) through the outbound gate then fire
+  /// the _onError terminal (claim-aware). The shared "fail this session with code N"
+  /// idiom — the code is stated ONCE so the wire code and the reported code cannot
+  /// diverge (SIMP-2).
+  void failWithClose(SessionId sid, std::uint16_t code, const std::string &reason)
+  {
+    emitOrQueue(sid, WebSocketFrame::makeClose(code, "").serialize(false), true);
+    fireTerminalOnce(sid, TermChannel::Error, code, reason);
+  }
+
+  /// \brief 2026-09-12-2 (C1/M2/H1): fire a terminal that was DEFERRED while a drain
+  /// ran or bytes were pending. Called at drain completion and after the 101 flush,
+  /// on the pool worker, with NO lock held. Only acts when the session is quiescent
+  /// (connectDelivered, not parsing, buffer empty, no terminal yet) so it never
+  /// races an in-progress drain; a deferredError (overflow 1009) takes precedence
+  /// over a deferredClose (transport). Fires via the claim (exactly-once) OUTSIDE
+  /// the lock.
+  void resolvePendingTerminal(SessionId sid)
+  {
+    bool fireError = false;
+    bool fireClose = false;
+    std::uint16_t code = 0;
+    std::string reason;
+    {
       std::lock_guard<std::mutex> lock(_wsMutex);
       auto it = _sessions.find(sid);
       if (it == _sessions.end())
       {
-        guard.active = false; // erased by teardown; nothing to clear
         return;
       }
-      if (terminated || it->second.terminalFired)
+      auto &s = it->second;
+      if (!s.connectDelivered || s.terminalFired || s.parsing || !s.buffer.empty())
       {
-        // D1: a terminal was signaled — drop the remainder, never parse past it.
-        it->second.buffer.clear();
-        it->second.parsing = false;
-        guard.active = false;
-        return;
+        return; // not the resolution point — a drain/commit will handle it
       }
-      // Prepend the unconsumed remainder BEFORE bytes that accrued during the parse
-      // (stream order), matching the pre-v3 behavior.
-      if (offset < localBuffer.size())
+      if (s.deferredError)
       {
-        std::vector<std::uint8_t> remainder(localBuffer.begin() + offset, localBuffer.end());
-        remainder.insert(remainder.end(), it->second.buffer.begin(), it->second.buffer.end());
-        it->second.buffer = std::move(remainder);
+        fireError = true;
+        code = s.deferredErrorCode != 0 ? s.deferredErrorCode : 1009;
       }
-      if (!loop || it->second.buffer.empty())
+      else if (s.deferredClose)
       {
-        it->second.parsing = false;
-        guard.active = false;
-        return;
+        fireClose = true;
+        code = s.deferredCloseCode;
+        reason = s.deferredCloseReason;
       }
-      localBuffer = std::move(it->second.buffer);
-      it->second.buffer.clear();
+    }
+    if (fireError)
+    {
+      failWithClose(sid, code, "message too big");
+    }
+    else if (fireClose)
+    {
+      fireTerminalOnce(sid, TermChannel::Close, code, reason);
     }
   }
 
-  /// \brief 2026-09-12-2 (D2): bounded-snapshot window drain, run by the pool worker
-  /// AFTER _onConnect but while connectDelivered is STILL false. Moves the window
-  /// buffer out ONCE and parses it (loop=false). Because connectDelivered is false,
-  /// a racing transport close DEFERS (deferOrFireClose) and a decoded graceful
-  /// CLOSE(1000) wins over any transport 1006 (H-A). Bytes arriving during the
-  /// parse accrue and are drained post-commit (drainResidual / the I/O thread).
-  void drainWindowSnapshot(SessionId sid)
+  /// \brief 2026-09-12-2 (D2, SIMP-1): claim the single-parser latch and drain the
+  /// session's buffer via parseBuffer. Shared by the two pool-worker drains:
+  ///  - drainWindowSnapshot (loop=false): a BOUNDED snapshot run AFTER _onConnect
+  ///    but while connectDelivered is STILL false. A racing transport close then
+  ///    DEFERS (deferOrFireClose) and a decoded graceful CLOSE(1000) wins over any
+  ///    transport 1006 (H-A). Bytes arriving during the parse accrue for the residual.
+  ///  - drainResidual (loop=true): run AFTER the 101 is flushed to drain bytes that
+  ///    accrued during the snapshot parse and prevent a strand (WS-HIGH-1new).
+  /// Both are serialized against the I/O-thread parser by the parsing latch (P12).
+  void drainLatched(SessionId sid, bool loop)
   {
     std::vector<std::uint8_t> localBuffer;
     {
@@ -638,31 +736,10 @@ protected:
       localBuffer = std::move(it->second.buffer);
       it->second.buffer.clear();
     }
-    parseBuffer(sid, std::move(localBuffer), /*loop=*/false);
+    parseBuffer(sid, std::move(localBuffer), loop);
   }
-
-  /// \brief 2026-09-12-2 (D2/WS-HIGH-1new): drain any residual window bytes AFTER
-  /// the 101 is flushed (handshakeResponseSent==true), on the pool worker. Covers
-  /// bytes that accrued during the snapshot parse and prevents the strand where a
-  /// buffered frame would otherwise wait for the next inbound byte. Safe against a
-  /// concurrent I/O-thread parse via the P12 latch.
-  void drainResidual(SessionId sid)
-  {
-    std::vector<std::uint8_t> localBuffer;
-    {
-      std::lock_guard<std::mutex> lock(_wsMutex);
-      auto it = _sessions.find(sid);
-      if (it == _sessions.end() || it->second.terminalFired || it->second.parsing ||
-          it->second.buffer.empty())
-      {
-        return;
-      }
-      it->second.parsing = true;
-      localBuffer = std::move(it->second.buffer);
-      it->second.buffer.clear();
-    }
-    parseBuffer(sid, std::move(localBuffer), /*loop=*/true);
-  }
+  void drainWindowSnapshot(SessionId sid) { drainLatched(sid, /*loop=*/false); }
+  void drainResidual(SessionId sid) { drainLatched(sid, /*loop=*/true); }
 
   /// \brief Transport-close teardown (2026-09-11-16 / 2026-09-11-23 CORE). On an
   /// abrupt client disconnect (TCP RST/FIN with no WS CLOSE frame — client crash,
@@ -706,6 +783,7 @@ protected:
   void onHandshakeResponseSent(SessionId sid, bool sent) override
   {
     bool doTeardown = false;
+    bool owedClose = false; // M3: fire a 1001 for a shutdown-race session with no terminal
     {
       std::lock_guard<std::mutex> lock(_wsMutex);
       auto it = _sessions.find(sid);
@@ -715,10 +793,23 @@ protected:
       }
       if (!sent)
       {
-        // Shutdown race: the 101 was not enqueued. Drop the queue; if a terminal was
-        // pending, still tear down (no leak). L2/D6.
+        // M3/D6 (shutdown race): the 101 was NOT enqueued. Drop the queue and mark
+        // handshakeResponseSent=true so any later transport close tears down
+        // immediately (erase, not defer) — no _sessions leak. If a terminal was
+        // already deferred, tear down now; if NONE was (onConnect fired, no close),
+        // fire an owed 1001 (going-away) so the app is never left with onConnect and
+        // no matching terminal.
         it->second.outboundQueue.clear();
-        doTeardown = it->second.pendingTeardown || it->second.terminalFired;
+        it->second.outboundQueueBytes = 0;
+        it->second.handshakeResponseSent = true;
+        if (it->second.pendingTeardown || it->second.terminalFired)
+        {
+          doTeardown = true;
+        }
+        else
+        {
+          owedClose = true;
+        }
       }
       else
       {
@@ -732,8 +823,15 @@ protected:
           sendRaw(sid, wire.data(), wire.size());
         }
         it->second.outboundQueue.clear();
+        it->second.outboundQueueBytes = 0;
         doTeardown = it->second.pendingTeardown;
       }
+    }
+    if (owedClose)
+    {
+      // handshakeResponseSent is now true, so fireTerminalOnce erases (not defers).
+      fireTerminalOnce(sid, TermChannel::Close, 1001, "going away");
+      return;
     }
     if (doTeardown)
     {
@@ -747,6 +845,9 @@ protected:
       // the drain produces goes straight to the wire AFTER the 101. Also closes the
       // strand where a buffered frame would otherwise await the next inbound byte.
       drainResidual(sid);
+      // Fire any terminal a transport close deferred during the pre-flush window /
+      // the residual drain (C1/M2).
+      resolvePendingTerminal(sid);
     }
   }
 
@@ -757,6 +858,15 @@ private:
 
   /// \brief 2026-09-12-2 (DATA-PLANE): terminal channel for fireTerminalOnce.
   enum class TermChannel { Close, Error };
+
+  // 2026-09-12-2 (D8/M5): bounds on the pre-101 outbound queue. The queue is fed
+  // by app sends from inside _onConnect plus one auto-Pong / CLOSE echo per
+  // in-window inbound frame; without a cap a peer that floods PINGs in the
+  // handshake window amplifies into millions of queued frames. On overflow the
+  // gate latches a deferred 1009 (never a silent drop). 8 MiB / 8192 frames is
+  // ample for any legitimate onConnect burst while bounding the amplification.
+  static constexpr std::size_t kMaxOutboundQueueBytes = 8u * 1024u * 1024u;
+  static constexpr std::size_t kMaxOutboundQueueFrames = 8192u;
 
   /// \brief 2026-09-12-2 (D5/P16): the OUTBOUND handshake gate, caller-holds-lock
   /// form. MUST be called with _wsMutex held. While the 101 has not been enqueued
@@ -772,18 +882,37 @@ private:
     {
       return; // a CLOSE was already emitted/queued: no further frame of any kind
     }
+    if (s.handshakeResponseSent)
+    {
+      // 101 already flushed: straight to the wire (transport backpressure applies).
+      if (isClose)
+      {
+        s.closeSent = true;
+      }
+      sendRaw(sid, wire.data(), wire.size());
+      return;
+    }
+    // Pre-101: QUEUE. D8/M5 — the queue is peer-influenced (a Pong per in-window
+    // PING) and must be bounded, else it is a memory-amplification DoS. On overflow
+    // (bytes OR count), DROP this frame and latch a deferred 1009 that fires
+    // post-onConnect (commit / drain completion) via the claim — NEVER a silent
+    // drop, NEVER a re-entrant callback here.
+    if (s.outboundQueueBytes + wire.size() > kMaxOutboundQueueBytes ||
+        s.outboundQueue.size() >= kMaxOutboundQueueFrames)
+    {
+      if (!s.deferredError && !s.terminalFired)
+      {
+        s.deferredError = true;
+        s.deferredErrorCode = 1009;
+      }
+      return; // dropped; the 1009 terminal will be fired post-onConnect
+    }
     if (isClose)
     {
       s.closeSent = true;
     }
-    if (s.handshakeResponseSent)
-    {
-      sendRaw(sid, wire.data(), wire.size());
-    }
-    else
-    {
-      s.outboundQueue.push_back(std::move(wire));
-    }
+    s.outboundQueueBytes += wire.size();
+    s.outboundQueue.push_back(std::move(wire));
   }
 
   /// \brief 2026-09-12-2 (D5/P16): the OUTBOUND gate, no-lock-held wrapper (for the
@@ -929,7 +1058,17 @@ private:
         {
           return; // a terminal (inbound CLOSE / protocol error) already fired — nothing owed
         }
-        if (!it->second.connectDelivered)
+        // DEFER when a drain is in progress OR undrained bytes remain OR onConnect
+        // has not been delivered. Deferring while (parsing || buffer non-empty)
+        // makes the DRAINER the sole terminal source for the duration of a drain
+        // (C1 fix): an in-window/residual message delivered outside _wsMutex by the
+        // pool-worker drainer cannot be reordered after this transport terminal,
+        // and a decoded graceful CLOSE(1000) in the buffer still wins over this
+        // 1006 (H-A, M2 residual fix). The drainer fires this deferred close when
+        // it finishes (resolvePendingTerminal). !connectDelivered defers to
+        // the commit (unchanged).
+        if (!it->second.connectDelivered || it->second.parsing ||
+            !it->second.buffer.empty())
         {
           if (!it->second.deferredClose)
           {
@@ -944,7 +1083,7 @@ private:
       }
       if (!deferred)
       {
-        // connectDelivered==true: claim-aware fire + defer-or-erase teardown.
+        // connectDelivered==true, no drain active/pending: claim-aware fire now.
         fireTerminalOnce(sid, TermChannel::Close, code, reason);
       }
     }
@@ -990,18 +1129,6 @@ private:
     closeSession(sid);
   }
 
-  /// \brief Erase the per-session state under _wsMutex then tear the transport
-  /// session down — the shared teardown for a protocol-error / bad-alloc close,
-  /// mirroring the inbound-CLOSE handling.
-  void eraseAndCloseSession(SessionId sid)
-  {
-    {
-      std::lock_guard<std::mutex> lock(_wsMutex);
-      _sessions.erase(sid);
-    }
-    closeSession(sid);
-  }
-
   /// \brief Dispatch one parsed frame. Returns true iff the session was torn down
   /// and the parse loop MUST stop (no further frame may be dispatched on it).
   /// Normal data / ping / pong return false.
@@ -1010,8 +1137,7 @@ private:
     // WS-M1 (RFC 6455 §5.1): the server MUST close on ANY unmasked client frame.
     if (!frame.masked)
     {
-      emitOrQueue(sid, WebSocketFrame::makeClose(1002, "").serialize(false), true);
-      fireTerminalOnce(sid, TermChannel::Error, 1002, "client frame not masked");
+      failWithClose(sid, 1002, "client frame not masked");
       return true;
     }
 
@@ -1044,8 +1170,7 @@ private:
       auto v = frame.validateClose();
       if (!v.ok)
       {
-        emitOrQueue(sid, WebSocketFrame::makeClose(v.failCode, "").serialize(false), true);
-        fireTerminalOnce(sid, TermChannel::Error, v.failCode, "invalid CLOSE frame");
+        failWithClose(sid, v.failCode, "invalid CLOSE frame");
         return true;
       }
 
@@ -1063,8 +1188,7 @@ private:
     {
       // Unknown/reserved opcode. parse() already rejects reserved opcodes (1002),
       // so this is a safety net.
-      emitOrQueue(sid, WebSocketFrame::makeClose(1002, "").serialize(false), true);
-      fireTerminalOnce(sid, TermChannel::Error, 1002, "Received reserved/unknown opcode");
+      failWithClose(sid, 1002, "Received reserved/unknown opcode");
       return true;
     }
     }
@@ -1157,15 +1281,13 @@ private:
     // never keep accumulating data and no frame egresses before the 101.
     if (fragmentError)
     {
-      emitOrQueue(sid, WebSocketFrame::makeClose(1002, "").serialize(false), true);
-      fireTerminalOnce(sid, TermChannel::Error, 1002, "fragmentation protocol error");
+      failWithClose(sid, 1002, "fragmentation protocol error");
       return true;
     }
 
     if (tooLarge)
     {
-      emitOrQueue(sid, WebSocketFrame::makeClose(1009, "").serialize(false), true);
-      fireTerminalOnce(sid, TermChannel::Error, 1009, "Message exceeded maxFrameSize");
+      failWithClose(sid, 1009, "Message exceeded maxFrameSize");
       return true;
     }
 
@@ -1175,8 +1297,7 @@ private:
       {
         if (!WebSocketFrame::isValidUtf8(messagePayload))
         {
-          emitOrQueue(sid, WebSocketFrame::makeClose(1007, "").serialize(false), true);
-          fireTerminalOnce(sid, TermChannel::Error, 1007, "invalid UTF-8 in text message");
+          failWithClose(sid, 1007, "invalid UTF-8 in text message");
           return true;
         }
 
@@ -1223,6 +1344,7 @@ private:
     bool deferredError = false;       // D3 an in-window protocol/overflow error to fire post-onConnect
     std::uint16_t deferredErrorCode = 0;
     std::vector<std::vector<std::uint8_t>> outboundQueue; // P15 FIFO wire frames queued pre-101
+    std::size_t outboundQueueBytes = 0; // D8/M5 running size of outboundQueue (cap enforcement)
   };
 
   mutable std::mutex _wsMutex; // mutable so the const isSessionActive can lock it

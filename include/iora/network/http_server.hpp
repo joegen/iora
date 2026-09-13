@@ -828,6 +828,18 @@ protected:
   bool markSessionUpgradedIfLive(SessionId sid)
   {
     std::lock_guard<std::mutex> lock(_sessionMutex);
+    // 2026-09-12-2 (P18, UNCONDITIONAL per OQ-2): if sid is ALREADY marked
+    // upgraded, an upgrade already ran for this never-recycled SessionId. Reject —
+    // this closes the L-1 double-onConnect window where a steady-state inbound
+    // CLOSE erased _sessions[sid] (via fireTerminalOnce) while _upgradedSessions /
+    // _sessionInfo stayed briefly live, letting a starved second pipelined-upgrade
+    // worker's try_emplace succeed and re-establish (a second onConnect after
+    // onClose). SessionIds are monotonic/never-recycled (tcp_engine.hpp), so an
+    // existing marker unambiguously means "already upgraded".
+    if (_upgradedSessions.find(sid) != _upgradedSessions.end())
+    {
+      return false;
+    }
     if (_sessionInfo.find(sid) == _sessionInfo.end())
     {
       return false;

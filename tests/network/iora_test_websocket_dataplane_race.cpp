@@ -529,3 +529,275 @@ TEST_CASE("WS data-plane: concurrent double-upgrade -> exactly one onConnect",
   ::close(fd);
   server.stop();
 }
+
+// ── Round-1 steps-4-8 regression additions (fold of review findings) ─────────────
+
+// WEB-M2/H5/D3: an in-window inbound FLOOD exceeding maxFrameSize+14 is bounded and
+// closed 1009 (via _onError) AFTER onConnect — must FAIL against an uncapped P11.
+TEST_CASE("WS data-plane: in-window inbound flood -> bounded, 1009 after onConnect",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  server.setMaxFrameSize(4096); // small cap so the flood is cheap
+  CbLog log;
+  wireLog(server, log);
+  server.armPauseAt(WebSocketServer::WsUpgradePhase::AfterMark);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  REQUIRE(server.waitReached());
+  // Stream > maxFrameSize+14 of unparsed bytes while onConnect is paused.
+  std::vector<std::uint8_t> junk(9000, 0x00);
+  ::send(fd, junk.data(), junk.size(), 0);
+  std::this_thread::sleep_for(120ms);
+  REQUIRE(log.connects.load() == 0);
+  server.releaseWorker();
+
+  REQUIRE(waitFor([&] { return log.errors.load() >= 1; }));
+  std::this_thread::sleep_for(120ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect"); // onConnect strictly precedes the overflow terminal (D3)
+  REQUIRE(ev[1] == "error");
+  ::close(fd);
+  server.stop();
+}
+
+// web-MEDIUM-1/D7: a single LEGAL max-payload frame pipelined in-window is delivered,
+// NOT falsely rejected 1009 at the maxFrameSize boundary.
+TEST_CASE("WS data-plane: in-window single max-payload frame -> delivered, not 1009",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  server.setMaxFrameSize(4096);
+  CbLog log;
+  wireLog(server, log);
+  server.armPauseAt(WebSocketServer::WsUpgradePhase::AfterMark);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  REQUIRE(server.waitReached());
+  std::string maxPayload(4096, 'a'); // exactly maxFrameSize
+  auto tf = maskedFrame(WebSocketFrame::makeText(maxPayload));
+  ::send(fd, tf.data(), tf.size(), 0);
+  std::this_thread::sleep_for(120ms);
+  server.releaseWorker();
+
+  REQUIRE(waitFor([&] { return log.messages.load() >= 1; }));
+  std::this_thread::sleep_for(80ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect");
+  REQUIRE(ev[1] == std::string("msg:") + maxPayload); // delivered, not 1009
+  REQUIRE(log.errors.load() == 0);
+  ::close(fd);
+  server.stop();
+}
+
+// H3/P11: a fragmented message split across the HTTP-leftover (same segment as the
+// Upgrade) and the in-window buffer reassembles in stream order — must FAIL against
+// drain-window-first / append-after.
+TEST_CASE("WS data-plane: fragment START in leftover + CONTINUATION in window -> in order",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.armPauseAt(WebSocketServer::WsUpgradePhase::BeforeMark);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  // Same-segment: Upgrade request + a masked TEXT fragment START (fin=false).
+  auto start = maskedFrame(WebSocketFrame::makeText("Hello ", /*fin=*/false));
+  int fd = rawConnect(port);
+  REQUIRE(fd >= 0);
+  std::string seg = upgradeRequest();
+  seg.append(reinterpret_cast<const char *>(start.data()), start.size());
+  ::send(fd, seg.data(), seg.size(), 0);
+  REQUIRE(server.waitReached()); // paused BeforeMark; leftover (START) sits in _sessionInfo
+
+  // While paused, send the CONTINUATION (fin=true) — it lands in the window buffer.
+  auto cont = maskedFrame(WebSocketFrame::makeContinuation(
+    std::vector<std::uint8_t>{'w', 'o', 'r', 'l', 'd'}, /*fin=*/true));
+  ::send(fd, cont.data(), cont.size(), 0);
+  std::this_thread::sleep_for(100ms);
+  server.releaseWorker();
+
+  REQUIRE(waitFor([&] { return log.messages.load() >= 1; }));
+  std::this_thread::sleep_for(80ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect");
+  REQUIRE(ev[1] == "msg:Hello world"); // stream order preserved across the splice
+  ::close(fd);
+  server.stop();
+}
+
+// M4: an upgrade REJECTION (bad WS version -> 426) must NOT invoke the WS data path
+// (no onConnect); the handshake hook is only for a real 101.
+TEST_CASE("WS data-plane: upgrade rejection (426) -> no onConnect, no WS session",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port, "12"); // unsupported version
+  REQUIRE(fd >= 0);
+  std::string resp = readAvail(fd, 1500ms);
+  REQUIRE(resp.find("426") != std::string::npos);
+  std::this_thread::sleep_for(120ms);
+  REQUIRE(log.connects.load() == 0);
+  REQUIRE(server.wsSessions() == 0);
+  ::close(fd);
+  server.stop();
+}
+
+// M3/§5.5.1: an app sendText issued AFTER sendClose inside onConnect is dropped
+// (data-after-close), while the CLOSE is flushed after the 101.
+TEST_CASE("WS data-plane: sendClose then sendText in onConnect -> text dropped after close",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  std::atomic<int> connects{0};
+  server.setOnConnect([&](SessionId sid, const std::string &)
+  {
+    connects.fetch_add(1);
+    server.sendClose(sid, 1000, "");   // queued CLOSE (sets closeSent)
+    server.sendText(sid, "SHOULD_DROP"); // must be dropped (closeSent)
+  });
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  std::string wire = readAvail(fd, 1500ms);
+  REQUIRE(connects.load() == 1);
+  REQUIRE(wire.find("HTTP/1.1 101") == 0);
+  auto off = firstFrameOffset(wire);
+  REQUIRE(off != std::string::npos);
+  REQUIRE(opcodeAt(wire, off) == 0x08);                 // first (and only) frame is CLOSE
+  REQUIRE(wire.find("SHOULD_DROP", off) == std::string::npos); // text dropped
+  ::close(fd);
+  server.stop();
+}
+
+// §1.3/§7.4.1: an in-window protocol error puts 101 THEN a CLOSE(1002) on the wire
+// (never a bare CLOSE before the 101), and the wire close code is 1002 — NOT a
+// callback-only 1005/1006/1015.
+TEST_CASE("WS data-plane: in-window protocol error -> wire 101 then CLOSE(1002)",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.armPauseAt(WebSocketServer::WsUpgradePhase::AfterMark);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  REQUIRE(server.waitReached());
+  auto bad = WebSocketFrame::makeText("x").serialize(false); // UNMASKED -> 1002
+  ::send(fd, bad.data(), bad.size(), 0);
+  std::this_thread::sleep_for(80ms);
+  server.releaseWorker();
+
+  std::string wire = readAvail(fd, 1500ms);
+  REQUIRE(wire.find("HTTP/1.1 101") == 0);
+  auto off = firstFrameOffset(wire);
+  REQUIRE(off != std::string::npos);
+  REQUIRE(off + 4 <= wire.size());
+  REQUIRE(opcodeAt(wire, off) == 0x08);                            // CLOSE frame
+  REQUIRE((static_cast<std::uint8_t>(wire[off + 1]) & 0x7F) == 2); // 2-byte payload = code
+  std::uint16_t code = (static_cast<std::uint8_t>(wire[off + 2]) << 8) |
+                       static_cast<std::uint8_t>(wire[off + 3]);
+  REQUIRE(code == 1002); // never 1005/1006/1015 on the wire
+  ::close(fd);
+  server.stop();
+}
+
+// M3/P16: a PING buffered AFTER a CLOSE in the same in-window buffer produces NO
+// Pong on the wire (the terminal drops the remainder; closeSent gates any emit).
+TEST_CASE("WS data-plane: in-window PING after CLOSE -> no Pong on the wire",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.armPauseAt(WebSocketServer::WsUpgradePhase::AfterMark);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  REQUIRE(server.waitReached());
+  std::string seg;
+  auto cf = maskedFrame(WebSocketFrame::makeClose(1000, ""));
+  auto pf = maskedFrame(WebSocketFrame::makePing({0x09}));
+  seg.append(reinterpret_cast<const char *>(cf.data()), cf.size());
+  seg.append(reinterpret_cast<const char *>(pf.data()), pf.size());
+  ::send(fd, seg.data(), seg.size(), 0);
+  std::this_thread::sleep_for(80ms);
+  server.releaseWorker();
+
+  std::string wire = readAvail(fd, 1500ms);
+  auto off = firstFrameOffset(wire);
+  REQUIRE(off != std::string::npos);
+  // Scan all frames after the 101: a CLOSE echo is allowed, a Pong (0x0A) is NOT.
+  bool sawPong = false;
+  for (std::size_t i = off; i < wire.size(); ++i)
+  {
+    if (opcodeAt(wire, i) == 0x0A)
+    {
+      sawPong = true;
+      break;
+    }
+  }
+  REQUIRE_FALSE(sawPong);
+  ::close(fd);
+  server.stop();
+}
+
+// Same-segment CLOSE: client sends Upgrade + a masked CLOSE(1000) in ONE segment
+// (the CLOSE lands in the HTTP leftover) -> onClose(1000) AFTER onConnect.
+TEST_CASE("WS data-plane: same-segment Upgrade+CLOSE -> onClose(1000) after onConnect",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawConnect(port);
+  REQUIRE(fd >= 0);
+  std::string seg = upgradeRequest();
+  auto cf = maskedFrame(WebSocketFrame::makeClose(1000, ""));
+  seg.append(reinterpret_cast<const char *>(cf.data()), cf.size());
+  ::send(fd, seg.data(), seg.size(), 0);
+
+  REQUIRE(waitFor([&] { return log.closes.load() >= 1; }));
+  std::this_thread::sleep_for(100ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect");
+  REQUIRE(ev[1] == "close:1000");
+  REQUIRE(log.closes.load() == 1);
+  ::close(fd);
+  server.stop();
+}
