@@ -222,6 +222,7 @@ public:
   }
   std::size_t wsSessions() const { return wsSessionCountForTest(); }
   std::size_t upgradedSessions() const { return upgradedSessionCountForTest(); }
+  void armDrainThrowOnce() { _throwDrainFrame.store(true); }
 
 protected:
   void onUpgradeRacePhase(SessionId, WsUpgradePhase phase) override
@@ -230,6 +231,13 @@ protected:
     {
       _reached.set_value();
       _release.get_future().wait();
+    }
+  }
+  void onDrainFrameForTest(SessionId) override
+  {
+    if (_throwDrainFrame.exchange(false))
+    {
+      throw std::runtime_error("injected drain-frame fault");
     }
   }
   void onTransportSessionClosed(SessionId) override { _closedHookCount.fetch_add(1); }
@@ -241,6 +249,7 @@ private:
   std::promise<void> _reached;
   std::promise<void> _release;
   std::atomic<int> _closedHookCount{0};
+  std::atomic<bool> _throwDrainFrame{false};
 };
 
 static void wireLog(DataPlaneServer &server, CbLog &log)
@@ -799,5 +808,140 @@ TEST_CASE("WS data-plane: same-segment Upgrade+CLOSE -> onClose(1000) after onCo
   REQUIRE(ev[1] == "close:1000");
   REQUIRE(log.closes.load() == 1);
   ::close(fd);
+  server.stop();
+}
+
+// ── Steps-4-8 round-2 fold additions ─────────────────────────────────────────────
+
+// cpp17-HIGH-1: a graceful CLOSE(1000) arriving AFTER the bounded snapshot drain
+// (injected at the AfterSnapshot seam) plus a transport FIN must still surface
+// onClose(1000) — the commit drains-before-verdict so the decoded 1000 wins over the
+// deferred transport 1006. Must FAIL against a build that reads deferredClose and
+// fires 1006 without draining.
+TEST_CASE("WS data-plane: CLOSE(1000) after snapshot + FIN -> onClose(1000) not 1006",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.armPauseAt(WebSocketServer::WsUpgradePhase::AfterSnapshot);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port); // no pipelined frame -> the snapshot drains nothing
+  REQUIRE(fd >= 0);
+  REQUIRE(server.waitReached()); // paused AFTER the snapshot, before the commit
+  auto cf = maskedFrame(WebSocketFrame::makeClose(1000, ""));
+  ::send(fd, cf.data(), cf.size(), 0); // lands in the window buffer (connectDelivered=false)
+  std::this_thread::sleep_for(40ms);
+  ::close(fd);                          // transport FIN -> deferredClose(1006)
+  REQUIRE(server.waitTransportClosed());
+  server.releaseWorker();
+
+  REQUIRE(waitFor([&] { return log.closes.load() >= 1; }));
+  std::this_thread::sleep_for(120ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect");
+  REQUIRE(ev[1] == "close:1000"); // decoded 1000, NOT the transport 1006
+  REQUIRE(log.closes.load() == 1);
+  server.stop();
+}
+
+// web-F-1/H1/D8: the OUTBOUND queue cap — an app that floods sends inside onConnect
+// past the frame-count cap is bounded and closed 1009 (via _onError) after onConnect.
+TEST_CASE("WS data-plane: outbound queue flood in onConnect -> bounded, 1009",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  std::atomic<int> connects{0};
+  std::atomic<int> errors{0};
+  server.setOnConnect([&](SessionId sid, const std::string &)
+  {
+    connects.fetch_add(1);
+    for (int i = 0; i < 8300; ++i) // > kMaxOutboundQueueFrames (8192)
+    {
+      server.sendText(sid, "x");
+    }
+  });
+  server.setOnError([&](SessionId, const std::string &) { errors.fetch_add(1); });
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  REQUIRE(waitFor([&] { return errors.load() >= 1; }, 5000ms));
+  std::this_thread::sleep_for(80ms);
+  REQUIRE(connects.load() == 1);
+  REQUIRE(errors.load() == 1); // exactly one terminal, after onConnect
+  ::close(fd);
+  server.stop();
+}
+
+// web-F-4: a same-segment HTTP leftover that by itself exceeds the window cap
+// (maxFrameSize+14) latches 1009 at the splice re-check -> onError after onConnect.
+TEST_CASE("WS data-plane: oversize same-segment leftover -> 1009 after onConnect",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  server.setMaxFrameSize(64);
+  CbLog log;
+  wireLog(server, log);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawConnect(port);
+  REQUIRE(fd >= 0);
+  std::string seg = upgradeRequest();
+  seg.append(200, 'Z'); // 200-byte leftover > 64+14 window cap
+  ::send(fd, seg.data(), seg.size(), 0);
+
+  REQUIRE(waitFor([&] { return log.errors.load() >= 1; }, 5000ms));
+  std::this_thread::sleep_for(80ms);
+  auto ev = log.snapshot();
+  REQUIRE(ev.size() >= 2);
+  REQUIRE(ev[0] == "connect");
+  REQUIRE(ev[1] == "error");
+  ::close(fd);
+  server.stop();
+}
+
+// cpp17-M1/H3/M2: a throw mid-drain (injected per-frame) closes exactly that session
+// with a defined terminal and does NOT stall the server — a fresh connection still
+// completes onConnect and delivers a message (the parsing latch was reset).
+TEST_CASE("WS data-plane: throwing parse mid-drain -> session closed, no stall",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  std::string resp = readAvail(fd, 2000ms);
+  REQUIRE(resp.find("HTTP/1.1 101") != std::string::npos);
+  REQUIRE(waitFor([&] { return log.connects.load() >= 1; }));
+
+  server.armDrainThrowOnce();
+  auto tf = maskedFrame(WebSocketFrame::makeText("boom"));
+  ::send(fd, tf.data(), tf.size(), 0);
+  REQUIRE(waitFor([&] { return log.errors.load() >= 1; })); // contained terminal, not a crash
+  ::close(fd);
+
+  // The server survived and did not stall: a fresh session completes normally.
+  int fd2 = rawUpgradeConnect(port);
+  REQUIRE(fd2 >= 0);
+  std::string resp2 = readAvail(fd2, 2000ms);
+  REQUIRE(resp2.find("HTTP/1.1 101") != std::string::npos);
+  auto tf2 = maskedFrame(WebSocketFrame::makeText("ok"));
+  ::send(fd2, tf2.data(), tf2.size(), 0);
+  REQUIRE(waitFor([&] { return log.messages.load() >= 1; }));
+  ::close(fd2);
   server.stop();
 }
