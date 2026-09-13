@@ -439,6 +439,14 @@ protected:
       }
       committed = true; // past the abort window
 
+      // MEDIUM-2: contain the post-commit verdict tail. _onConnect has fired and
+      // connectDelivered==true, but the caller has not sent the 101 and no terminal
+      // has yet fired; an allocation throw from failWithClose / fireTerminalOnce here
+      // must NOT unwind out of onUpgradeRequest (which would leave onConnect with no
+      // matching terminal + a leaked pending entry). Fire a defined terminal + tear
+      // down, suppress the 101, and return — never rethrow past the commit.
+      try
+      {
       // D3: an in-window inbound-buffer overflow (H5) fires 1009 AFTER onConnect.
       if (wantError)
       {
@@ -503,6 +511,32 @@ protected:
       // Alive -> P7 v2: the caller sends the 101, then onHandshakeResponseSent
       // flushes the outbound queue (any app sends + a queued CLOSE echo) and, if a
       // terminal was deferred, tears down (wire order 101 -> echo -> FIN).
+      }
+      catch (...)
+      {
+        // MEDIUM-2: post-commit containment. Fire a defined terminal (if none has),
+        // treat as flushed so it erases, tear down, suppress the 101, and swallow —
+        // never rethrow with onConnect delivered but no terminal owed. Best-effort
+        // under OOM (the containment itself may throw; swallow that too).
+        try
+        {
+          {
+            std::lock_guard<std::mutex> lock(_wsMutex);
+            auto it = _sessions.find(sid);
+            if (it != _sessions.end())
+            {
+              it->second.handshakeResponseSent = true;
+            }
+          }
+          fireTerminalOnce(sid, TermChannel::Error, 1011, "internal error");
+          tearDownNow(sid);
+        }
+        catch (...)
+        {
+        }
+        res._suppressSend = true;
+        return true;
+      }
     }
     catch (...)
     {
@@ -674,6 +708,13 @@ protected:
           guard.active = false;
           return;
         }
+        // CRITICAL-1: the inner loop consumed every COMPLETE frame and stopped at
+        // the first incomplete one, so any unconsumed remainder (offset < size) is a
+        // single PARTIAL frame. Re-looping helps ONLY if new bytes accrued on the
+        // I/O thread during this pass — otherwise re-parsing the same partial spins
+        // at 100% CPU (a frame split across TCP reads is normal). Capture whether new
+        // bytes accrued BEFORE prepending the remainder.
+        bool accrued = !it->second.buffer.empty();
         // Prepend the unconsumed remainder BEFORE bytes that accrued during the
         // parse (stream order), matching the pre-v3 behavior.
         if (offset < localBuffer.size())
@@ -682,7 +723,11 @@ protected:
           remainder.insert(remainder.end(), it->second.buffer.begin(), it->second.buffer.end());
           it->second.buffer = std::move(remainder);
         }
-        if (!loop || it->second.buffer.empty())
+        // Loop again only if we made progress this pass (accrued new bytes). If not,
+        // leave the partial buffered for the NEXT onUpgradedData (the pre-land
+        // single-pass behavior) — no complete frame is ever stranded because the
+        // inner loop already drained them all.
+        if (!loop || !accrued)
         {
           it->second.parsing = false;
           guard.active = false;
@@ -966,6 +1011,15 @@ private:
     if (s.closeSent)
     {
       return; // a CLOSE was already emitted/queued: no further frame of any kind
+    }
+    // MEDIUM-1 (web M-1): once an outbound-overflow 1009 is latched, treat it like a
+    // soft closeSent — DROP further non-CLOSE frames so in-progress producers (app
+    // sends in onConnect, auto-Pongs during the window drain) cannot re-fill the
+    // just-cleared queue (which would flush junk and, at refill-to-cap, drop the
+    // resolving CLOSE(1009) itself -> bare FIN). The resolving CLOSE still passes.
+    if (s.deferredError && !isClose)
+    {
+      return;
     }
     if (s.handshakeResponseSent)
     {

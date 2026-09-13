@@ -223,6 +223,7 @@ public:
   std::size_t wsSessions() const { return wsSessionCountForTest(); }
   std::size_t upgradedSessions() const { return upgradedSessionCountForTest(); }
   void armDrainThrowOnce() { _throwDrainFrame.store(true); }
+  int drainFrameCalls() const { return _drainFrameCalls.load(); }
 
 protected:
   void onUpgradeRacePhase(SessionId, WsUpgradePhase phase) override
@@ -235,6 +236,7 @@ protected:
   }
   void onDrainFrameForTest(SessionId) override
   {
+    _drainFrameCalls.fetch_add(1); // spin detector (CRITICAL-1): bounded per real frame
     if (_throwDrainFrame.exchange(false))
     {
       throw std::runtime_error("injected drain-frame fault");
@@ -250,6 +252,7 @@ private:
   std::promise<void> _release;
   std::atomic<int> _closedHookCount{0};
   std::atomic<bool> _throwDrainFrame{false};
+  std::atomic<int> _drainFrameCalls{0};
 };
 
 static void wireLog(DataPlaneServer &server, CbLog &log)
@@ -943,5 +946,96 @@ TEST_CASE("WS data-plane: throwing parse mid-drain -> session closed, no stall",
   ::send(fd2, tf2.data(), tf2.size(), 0);
   REQUIRE(waitFor([&] { return log.messages.load() >= 1; }));
   ::close(fd2);
+  server.stop();
+}
+
+// ── Steps-4-8 round-3 fold additions ─────────────────────────────────────────────
+
+// CRITICAL-1: a steady-state WS frame split across two ::send calls (a partial that
+// stalls) must NOT spin the drainer, and must reassemble+deliver once completed. The
+// spin detector: onDrainFrameForTest is called once per real parse attempt, so a
+// bounded count while a partial sits proves the loop-until-empty does not busy-spin.
+TEST_CASE("WS data-plane: steady-state split/partial frame -> no drain spin, reassembles",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  CbLog log;
+  wireLog(server, log);
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  std::string resp = readAvail(fd, 2000ms);
+  REQUIRE(resp.find("HTTP/1.1 101") != std::string::npos);
+  REQUIRE(waitFor([&] { return log.connects.load() >= 1; }));
+
+  auto full = maskedFrame(WebSocketFrame::makeText("splitmessage"));
+  int before = server.drainFrameCalls();
+  // Send only the first 3 bytes (an incomplete frame) and stall.
+  ::send(fd, full.data(), 3, 0);
+  std::this_thread::sleep_for(300ms);
+  // No message yet, no spurious terminal, and the drainer did NOT busy-spin on the
+  // partial (a spin would be thousands+ of parse attempts in 300ms).
+  REQUIRE(log.messages.load() == 0);
+  REQUIRE(log.errors.load() == 0);
+  REQUIRE(log.closes.load() == 0);
+  REQUIRE((server.drainFrameCalls() - before) < 50);
+
+  // Deliver the rest -> the frame reassembles and onMessage fires.
+  ::send(fd, full.data() + 3, full.size() - 3, 0);
+  REQUIRE(waitFor([&] { return log.messages.load() >= 1; }));
+  auto ev = log.snapshot();
+  REQUIRE(ev.back() == "msg:splitmessage");
+  ::close(fd);
+  server.stop();
+}
+
+// MEDIUM-1 (web M-1): an onConnect flood well past 2x the outbound cap ends with a
+// CLOSE(1009) on the wire (never starved to a bare FIN) and NO junk TEXT frame flushed
+// after the 101 — the deferredError latch drops further non-CLOSE frames.
+TEST_CASE("WS data-plane: outbound flood > 2x cap -> wire ends in CLOSE(1009), no junk",
+          "[ws][dataplane]")
+{
+  auto port = nextPort();
+  DataPlaneServer server("127.0.0.1", port);
+  std::atomic<int> connects{0};
+  server.setOnConnect([&](SessionId sid, const std::string &)
+  {
+    connects.fetch_add(1);
+    for (int i = 0; i < 17000; ++i) // > 2 * kMaxOutboundQueueFrames (8192)
+    {
+      server.sendText(sid, "x");
+    }
+  });
+  server.start();
+  std::this_thread::sleep_for(100ms);
+
+  int fd = rawUpgradeConnect(port);
+  REQUIRE(fd >= 0);
+  std::string wire = readAvail(fd, 3000ms);
+  REQUIRE(connects.load() == 1);
+  REQUIRE(wire.find("HTTP/1.1 101") == 0);
+  auto off = firstFrameOffset(wire);
+  REQUIRE(off != std::string::npos);
+  // No TEXT frame (0x81) after the 101 (all junk dropped); a CLOSE(0x88, 1009) present.
+  bool sawText = false, sawClose1009 = false;
+  for (std::size_t i = off; i + 3 < wire.size();)
+  {
+    std::uint8_t op = static_cast<std::uint8_t>(wire[i]) & 0x0F;
+    std::uint8_t len = static_cast<std::uint8_t>(wire[i + 1]) & 0x7F;
+    if (op == 0x01) { sawText = true; }
+    if (op == 0x08 && len == 2)
+    {
+      std::uint16_t code = (static_cast<std::uint8_t>(wire[i + 2]) << 8) |
+                           static_cast<std::uint8_t>(wire[i + 3]);
+      if (code == 1009) { sawClose1009 = true; }
+    }
+    i += 2 + len; // server frames are unmasked: 2-byte header + payload (len <= 125 here)
+  }
+  REQUIRE_FALSE(sawText);
+  REQUIRE(sawClose1009);
+  ::close(fd);
   server.stop();
 }
