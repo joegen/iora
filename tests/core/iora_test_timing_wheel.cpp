@@ -8,6 +8,7 @@
 
 #include <iora/core/timing_wheel.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -976,11 +977,11 @@ struct LatenessCell
   long long delayMs = 0;
   long long scheduledAtMs = 0;
   SteadyClock::time_point t0{};
-  std::atomic<long long> firedNs{-1};
+  std::atomic<long long> firedMs{-1};
 };
 
 // Adds a cell and schedules its timer. A deque never moves its elements, so
-// the fired atomic each callback holds stays valid while cells are added.
+// the cell each callback holds stays valid while cells are added.
 void scheduleCell(TimingWheel &tw, std::deque<LatenessCell> &cells, long long delayMs,
                   SteadyClock::time_point start)
 {
@@ -989,9 +990,8 @@ void scheduleCell(TimingWheel &tw, std::deque<LatenessCell> &cells, long long de
   cell.t0 = SteadyClock::now();
   cell.scheduledAtMs =
     std::chrono::duration_cast<std::chrono::milliseconds>(cell.t0 - start).count();
-  auto *fired = &cell.firedNs;
-  const auto id = tw.schedule(std::chrono::milliseconds(delayMs), [fired]()
-                              { fired->store(SteadyClock::now().time_since_epoch().count()); });
+  const auto id = tw.schedule(std::chrono::milliseconds(delayMs),
+                              [&cell]() { cell.firedMs.store(elapsedMs(cell.t0)); });
   REQUIRE(id != InvalidTimerId);
 }
 
@@ -999,12 +999,8 @@ bool waitAllFired(const std::deque<LatenessCell> &cells, SteadyClock::time_point
 {
   while (SteadyClock::now() < deadline)
   {
-    bool all = true;
-    for (const auto &cell : cells)
-    {
-      all = all && cell.firedNs.load() >= 0;
-    }
-    if (all)
+    if (std::all_of(cells.begin(), cells.end(),
+                    [](const LatenessCell &c) { return c.firedMs.load() >= 0; }))
     {
       return true;
     }
@@ -1020,11 +1016,8 @@ void checkLateness(const std::deque<LatenessCell> &cells, long long tickMs)
     const auto &cell = cells[i];
     INFO("cell " << i << ": delay " << cell.delayMs << " ms scheduled at +" << cell.scheduledAtMs
                  << " ms");
-    REQUIRE(cell.firedNs.load() >= 0);
-    const auto fireMs =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-        SteadyClock::time_point(SteadyClock::duration(cell.firedNs.load())) - cell.t0)
-        .count();
+    const auto fireMs = cell.firedMs.load();
+    REQUIRE(fireMs >= 0);
     INFO("fired after " << fireMs << " ms");
     CHECK(fireMs >= cell.delayMs - tickMs);
     CHECK(fireMs <= cell.delayMs + 2 * tickMs + LATE_ALLOWANCE_MS);

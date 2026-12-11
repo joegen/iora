@@ -255,18 +255,14 @@ public:
       // left over (wake latency, pass time) carries into the next pass instead
       // of being lost on every pass.
       std::size_t ticksToProcess = 1;
-      bool carried = false;
-      if (_lastAdvanceTime != TimePoint{})
+      const auto elapsedTicks =
+        (_lastAdvanceTime == TimePoint{}) ? 0 : (now - _lastAdvanceTime) / _tickDuration;
+      if (elapsedTicks >= 1)
       {
-        const auto elapsedTicks = (now - _lastAdvanceTime) / _tickDuration;
-        if (elapsedTicks >= 1)
-        {
-          ticksToProcess = static_cast<std::size_t>(elapsedTicks);
-          _lastAdvanceTime += elapsedTicks * _tickDuration;
-          carried = true;
-        }
+        ticksToProcess = static_cast<std::size_t>(elapsedTicks);
+        _lastAdvanceTime += elapsedTicks * _tickDuration;
       }
-      if (!carried)
+      else
       {
         _lastAdvanceTime = now;
       }
@@ -295,13 +291,13 @@ public:
 
       // Drain deferred re-insertions under _wheelMutex, before releasing. Parked
       // entries stayed in _entryMap (they are live timers) and were not freed;
-      // insertEntry only re-links them. On the tick-thread path elapsedTicks >=
-      // 1 always (wait_for waits at least one tick and _lastAdvanceTime <= the
-      // previous pass's now), so currentTick lags `now` by less than one tick
-      // and remaining = deadline - now reaches its bucket at most that much
-      // early, where the deadline gate fires it. A manual early advance()
-      // (test-only, elapsedTicks == 0) processes one tick and may run
-      // currentTick ahead; the deadline gates still prevent early fires.
+      // insertEntry only re-links them. On the tick-thread path elapsedTicks >= 1
+      // always (wait_for waits at least one tick and _lastAdvanceTime <= the
+      // previous pass's now), so currentTick lags `now` by less than one tick and
+      // remaining = deadline - now places each entry at or before its true bucket.
+      // A manual advance() less than one tick after the previous one (test-only,
+      // elapsedTicks == 0) processes one tick and may move currentTick ahead of
+      // now; the deadline gates still keep any early fire under one tick.
       for (auto* e : deferred)
       {
         auto remaining = std::max(std::chrono::milliseconds(0),
