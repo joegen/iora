@@ -250,19 +250,26 @@ public:
     {
       std::lock_guard lock(_wheelMutex);
 
-      // Tick drift catch-up: compute how many ticks we should process
+      // Tick drift catch-up: process every whole tick elapsed since the time
+      // base and move the base by exactly those ticks, so the part of a tick
+      // left over (wake latency, pass time) carries into the next pass instead
+      // of being lost on every pass.
       std::size_t ticksToProcess = 1;
+      bool carried = false;
       if (_lastAdvanceTime != TimePoint{})
       {
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-          now - _lastAdvanceTime);
-        auto elapsedTicks = elapsed.count() / _tickDuration.count();
-        if (elapsedTicks > 1)
+        const auto elapsedTicks = (now - _lastAdvanceTime) / _tickDuration;
+        if (elapsedTicks >= 1)
         {
           ticksToProcess = static_cast<std::size_t>(elapsedTicks);
+          _lastAdvanceTime += elapsedTicks * _tickDuration;
+          carried = true;
         }
       }
-      _lastAdvanceTime = now;
+      if (!carried)
+      {
+        _lastAdvanceTime = now;
+      }
 
       // Not-yet-due entries encountered while collecting/cascading are staged
       // here and re-inserted AFTER the whole advance() pass (all tick iterations
@@ -288,8 +295,13 @@ public:
 
       // Drain deferred re-insertions under _wheelMutex, before releasing. Parked
       // entries stayed in _entryMap (they are live timers) and were not freed;
-      // insertEntry only re-links them. currentTick now corresponds to `now`, so
-      // remaining = deadline - now places each entry at its true future bucket.
+      // insertEntry only re-links them. On the tick-thread path elapsedTicks >=
+      // 1 always (wait_for waits at least one tick and _lastAdvanceTime <= the
+      // previous pass's now), so currentTick lags `now` by less than one tick
+      // and remaining = deadline - now reaches its bucket at most that much
+      // early, where the deadline gate fires it. A manual early advance()
+      // (test-only, elapsedTicks == 0) processes one tick and may run
+      // currentTick ahead; the deadline gates still prevent early fires.
       for (auto* e : deferred)
       {
         auto remaining = std::max(std::chrono::milliseconds(0),
@@ -636,14 +648,17 @@ private:
   // ── Wheel Operations ─────────────────────────────────────────────────
 
   /// \brief Insert an entry into the correct wheel bucket.
-  /// If the deadline has already passed or the computed bucket is behind
-  /// currentTick (heavy load / scheduling during advance), the entry is
-  /// placed in the CURRENT bucket of level 0 so it fires on the very
-  /// next advance() call. If the delay exceeds the wheel's representable span
-  /// (over-range), the entry is FORCED into the furthest representable bucket
-  /// with entry->deadline preserved, so the collectFromBucket/cascadeDown
-  /// deadline gate re-defers it (never masks it into an earlier bucket → early
-  /// misfire / cascade hang).
+  /// Precondition: _wheelMutex held; never called during collectFromBucket /
+  /// cascadeDown (callers: schedule, reschedule, and advance()'s deferred drain
+  /// after the whole pass). Offset 0 at level >= 1 is that level's pending
+  /// bucket, which the next wrap of the level below drains.
+  /// A zero or already-passed delay goes to the CURRENT bucket of level 0 so it
+  /// fires on the very next advance() call. An upper-level entry goes to the
+  /// last bucket drained at or before its deadline. If the delay exceeds the
+  /// wheel's representable span (over-range), the entry is FORCED into the
+  /// furthest bucket with entry->deadline preserved, so the deadline gates
+  /// re-defer it (never masks it into an earlier bucket -> early misfire /
+  /// cascade hang).
   void insertEntry(TimerEntry* entry, std::chrono::milliseconds delay)
   {
     auto ticks = delay.count() / _tickDuration.count();
@@ -659,38 +674,43 @@ private:
       return;
     }
 
+    // Level L buckets each cover span = ticksPerWheel^L level-0 ticks. Promote
+    // while the delay still covers a whole rotation of the current level.
+    // Overflow-safe: span grows only while span * ticksPerWheel <= d.
+    const auto d = static_cast<std::size_t>(ticks);
     std::size_t level = 0;
-    auto levelCap = static_cast<std::int64_t>(_ticksPerWheel);
-    while (level < _numWheels - 1 && ticks >= levelCap)
+    std::size_t span = 1;
+    while (level < _numWheels - 1 && d / span >= _ticksPerWheel)
     {
-      ticks /= levelCap; // levelCap == int64_t(_ticksPerWheel)
+      span *= _ticksPerWheel;
       ++level;
     }
 
-    auto& wheel = _wheels[level];
-    std::size_t idx;
-    if (ticks >= levelCap)
+    // Level L's currentTick is currentTick[0] / span (every level starts at 0
+    // and level L advances only when level L-1 wraps), and level-L bucket
+    // currentTick[L] + k is drained when currentTick[0] reaches
+    // (currentTick[L] + k + 1) * span. Pick the last bucket drained no later
+    // than the level-0 tick of the deadline, counting the position p of level 0
+    // inside the current level-L slot. Reached early by less than one span, the
+    // entry is deferred by the cascadeDown deadline gate and re-inserted lower,
+    // so it fires within a tick of its deadline instead of up to a span late.
+    // At level 0 (span 1) this is currentTick + d.
+    const std::size_t p = _wheels[0].currentTick & (span - 1);
+    std::size_t offset = (p + d + 1) / span - 1;
+    if (offset > _tickMask)
     {
-      // Over-range: even at the top level the delay still exceeds this wheel's
-      // span (ticks >= _ticksPerWheel). Masking (currentTick + ticks) &
-      // _tickMask would silently fold it into an EARLIER bucket -> early misfire
-      // at numWheels==1 (collectFromBucket has no cascade) and a same-bucket
-      // cascade re-insert -> hang at numWheels>=2. Instead FORCE the furthest
-      // representable bucket and keep entry->deadline intact; the deadline gate
-      // in collectFromBucket/cascadeDown re-defers the entry (via advance()'s
-      // scratch list) until `remaining` is in range. Forcing the furthest bucket
-      // (never idx from over-range ticks) guarantees idx != currentTick for
-      // _ticksPerWheel >= 2, so a re-insert never lands in a bucket being
-      // traversed. Overflow-safe: `ticks` is already divided down by the
-      // promotion loop, so this never materializes ticksPerWheel^numWheels.
-      idx = (wheel.currentTick + (_ticksPerWheel - 1)) & _tickMask;
+      // Over-range (top level only; below it offset <= ticksPerWheel - 1):
+      // masking would fold the entry into an EARLIER bucket -> early misfire at
+      // numWheels==1 (collectFromBucket has no cascade) and a same-bucket
+      // cascade re-insert -> hang at numWheels>=2. FORCE the furthest bucket and
+      // keep entry->deadline intact; the deadline gates in collectFromBucket /
+      // cascadeDown re-defer the entry (via advance()'s scratch list) until the
+      // remaining delay is in range.
+      offset = _tickMask;
     }
-    else
-    {
-      // In-range. At level 0, idx == currentTick & _tickMask means the entry is
-      // processed on the next advance() (current bucket) — correct.
-      idx = (wheel.currentTick + static_cast<std::size_t>(ticks)) & _tickMask;
-    }
+
+    auto &wheel = _wheels[level];
+    const std::size_t idx = (wheel.currentTick + offset) & _tickMask;
 
     entry->wheelLevel = level;
     entry->bucketIndex = idx;

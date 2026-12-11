@@ -10,6 +10,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -948,4 +950,175 @@ TEST_CASE("TW: concurrent over-range schedule/cancel/reschedule stress",
   std::this_thread::sleep_for(50ms);
   tw.stop();
   REQUIRE(tw.pendingCount() == 0); // no leak / no dangling entries
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Lateness: upper-level placement and the carried tick time base
+//
+// An upper-level timer goes to the last bucket drained at or before its
+// deadline, and advance() carries the part of a tick left over by each pass, so
+// a timer fires within a tick or two of its deadline whatever its level and
+// whatever the level-0 position when it was scheduled. Real steady_clock time;
+// each cell checks delay - tick <= fire <= delay + 2 * tick + LATE_ALLOWANCE_MS.
+// ══════════════════════════════════════════════════════════════════════════════
+
+namespace
+{
+// Allowance on top of 2 ticks for host scheduling: one late tick-thread wake
+// plus one preemption between t0 and the placement under the wheel lock.
+constexpr long long LATE_ALLOWANCE_MS = 40;
+
+using SteadyClock = std::chrono::steady_clock;
+
+// One timer under measurement. Declared before the wheel that fires it.
+struct LatenessCell
+{
+  long long delayMs = 0;
+  long long scheduledAtMs = 0;
+  SteadyClock::time_point t0{};
+  std::atomic<long long> firedNs{-1};
+};
+
+// Adds a cell and schedules its timer. A deque never moves its elements, so
+// the fired atomic each callback holds stays valid while cells are added.
+void scheduleCell(TimingWheel &tw, std::deque<LatenessCell> &cells, long long delayMs,
+                  SteadyClock::time_point start)
+{
+  auto &cell = cells.emplace_back();
+  cell.delayMs = delayMs;
+  cell.t0 = SteadyClock::now();
+  cell.scheduledAtMs =
+    std::chrono::duration_cast<std::chrono::milliseconds>(cell.t0 - start).count();
+  auto *fired = &cell.firedNs;
+  const auto id = tw.schedule(std::chrono::milliseconds(delayMs), [fired]()
+                              { fired->store(SteadyClock::now().time_since_epoch().count()); });
+  REQUIRE(id != InvalidTimerId);
+}
+
+bool waitAllFired(const std::deque<LatenessCell> &cells, SteadyClock::time_point deadline)
+{
+  while (SteadyClock::now() < deadline)
+  {
+    bool all = true;
+    for (const auto &cell : cells)
+    {
+      all = all && cell.firedNs.load() >= 0;
+    }
+    if (all)
+    {
+      return true;
+    }
+    std::this_thread::sleep_for(5ms);
+  }
+  return false;
+}
+
+void checkLateness(const std::deque<LatenessCell> &cells, long long tickMs)
+{
+  for (std::size_t i = 0; i < cells.size(); ++i)
+  {
+    const auto &cell = cells[i];
+    INFO("cell " << i << ": delay " << cell.delayMs << " ms scheduled at +" << cell.scheduledAtMs
+                 << " ms");
+    REQUIRE(cell.firedNs.load() >= 0);
+    const auto fireMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+        SteadyClock::time_point(SteadyClock::duration(cell.firedNs.load())) - cell.t0)
+        .count();
+    INFO("fired after " << fireMs << " ms");
+    CHECK(fireMs >= cell.delayMs - tickMs);
+    CHECK(fireMs <= cell.delayMs + 2 * tickMs + LATE_ALLOWANCE_MS);
+  }
+}
+} // namespace
+
+TEST_CASE("TW: level-1 timers fire on time at every level-0 position (SIP geometry)",
+          "[timing_wheel][lateness]")
+{
+  // 10 ms x 64 x 3: level 1 holds 640 ms .. 40.96 s. Scheduled right after
+  // start(), 3200 ms and 640 ms (the offset-0 pending bucket) were ~640 ms late
+  // with the old placement; the sweep moves the level-0 position across the
+  // level-1 slot.
+  constexpr long long tickMs = 10;
+  std::deque<LatenessCell> cells;
+  TimingWheel tw(std::chrono::milliseconds(tickMs), 64, 3);
+  tw.start();
+  const auto start = SteadyClock::now();
+
+  scheduleCell(tw, cells, 3200, start);
+  scheduleCell(tw, cells, 640, start);
+  scheduleCell(tw, cells, 1000, start);
+  for (int k = 1; k <= 7; ++k)
+  {
+    std::this_thread::sleep_until(start + std::chrono::milliseconds(80 * k));
+    scheduleCell(tw, cells, 3200, start);
+    scheduleCell(tw, cells, 1000, start);
+  }
+
+  const bool allFired = waitAllFired(cells, start + 560ms + 3200ms + 500ms);
+  tw.stop();
+  CHECK(allFired);
+  checkLateness(cells, tickMs);
+}
+
+TEST_CASE("TW: level-2 timers fire on time at every level-0 position", "[timing_wheel][lateness]")
+{
+  // 5 ms x 16 x 3: level 1 holds 80 ms .. 1.28 s, level 2 from 1.28 s.
+  // 1280 ms is the level-2 offset-0 pending bucket (old placement: ~1280 ms
+  // late); 1500 ms re-inserts level 2 -> level 1 -> level 0 (old: ~1060 ms
+  // late).
+  constexpr long long tickMs = 5;
+  std::deque<LatenessCell> cells;
+  TimingWheel tw(std::chrono::milliseconds(tickMs), 16, 3);
+  tw.start();
+  const auto start = SteadyClock::now();
+
+  scheduleCell(tw, cells, 1280, start);
+  scheduleCell(tw, cells, 1500, start);
+  for (int k = 1; k <= 7; ++k)
+  {
+    std::this_thread::sleep_until(start + std::chrono::milliseconds(160 * k));
+    scheduleCell(tw, cells, 1280, start);
+    scheduleCell(tw, cells, 1500, start);
+  }
+
+  const bool allFired = waitAllFired(cells, start + 1120ms + 1500ms + 500ms);
+  tw.stop();
+  CHECK(allFired);
+  checkLateness(cells, tickMs);
+}
+
+TEST_CASE("TW: a slow callback on every pass does not make later timers late",
+          "[timing_wheel][lateness]")
+{
+  // The thief re-schedules itself at 0 ms and sleeps 4 ms, so every pass takes
+  // ~14 ms of a 10 ms tick. Dropping the part of a tick left over each pass
+  // made a 2000 ms timer fire near 2800 ms.
+  constexpr long long tickMs = 10;
+  std::atomic<bool> thiefOn{true};
+  std::function<void()> thief;
+  std::deque<LatenessCell> cells;
+  TimingWheel tw(std::chrono::milliseconds(tickMs), 1024, 1);
+  // The only callback here that is not store-only: it sleeps and re-schedules
+  // itself, and runs no Catch2 macro.
+  thief = [&]()
+  {
+    if (!thiefOn.load())
+    {
+      return;
+    }
+    std::this_thread::sleep_for(4ms);
+    tw.schedule(0ms, thief);
+  };
+  tw.start();
+  const auto start = SteadyClock::now();
+  REQUIRE(tw.schedule(0ms, thief) != InvalidTimerId);
+  std::this_thread::sleep_for(50ms);
+
+  scheduleCell(tw, cells, 2000, start);
+  const bool allFired = waitAllFired(cells, cells.front().t0 + 3500ms);
+  thiefOn.store(false);
+  tw.stop();
+  CHECK(allFired);
+  checkLateness(cells, tickMs);
 }
