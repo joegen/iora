@@ -12,10 +12,13 @@
 #include <iora/network/http_client_pool.hpp>
 #include <iora/network/webhook_server.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
 #include <vector>
+
+#include <sys/resource.h>
 
 using namespace iora::test;
 using namespace iora::network;
@@ -732,8 +735,41 @@ TEST_CASE("HttpClientPool edge cases", "[http_client_pool][edge]")
 // Test: High Concurrency - 1000 Connections
 // ══════════════════════════════════════════════════════════════════════════
 
+/// Raises the RLIMIT_NOFILE soft limit for one test and restores it on scope exit.
+struct NoFileLimitRaise
+{
+  rlimit saved{};
+  bool active{false};
+
+  explicit NoFileLimitRaise(rlim_t wanted)
+  {
+    if (::getrlimit(RLIMIT_NOFILE, &saved) != 0 || saved.rlim_cur >= wanted)
+    {
+      return;
+    }
+    rlimit lim = saved;
+    lim.rlim_cur = std::min(wanted, saved.rlim_max);
+    active = ::setrlimit(RLIMIT_NOFILE, &lim) == 0;
+  }
+
+  ~NoFileLimitRaise()
+  {
+    if (active)
+    {
+      ::setrlimit(RLIMIT_NOFILE, &saved);
+    }
+  }
+};
+
 TEST_CASE("HttpClientPool 1000 concurrent connections with 200 OK", "[http_client_pool][high_concurrency]")
 {
+  // Every pooled HttpClient owns its own transport engine and DNS client, each
+  // holding an epoll fd, an eventfd and a timerfd. With 100 clients, the server and
+  // the sockets, this case peaks at about 1600 descriptors (measured on gobi-dev),
+  // above the common default soft limit of 1024. Declared first, so the limit is
+  // restored only after the server and the pool are gone.
+  NoFileLimitRaise noFileLimit(4096);
+
   HttpClientPoolTestFixture fixture;
 
   HttpClientPool::Config config;
