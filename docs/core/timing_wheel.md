@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 3.3 |
-| **Date** | 2026-10-22 |
+| **Version** | 3.4 |
+| **Date** | 2026-12-12 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/core/timing_wheel.hpp` |
 | **Namespace** | `iora::core` |
@@ -24,6 +24,7 @@
 | 3.1 | 2026-09-11 | Over-max-delay fix landed (iora `c7095c6`, tracker `tasks/iora/completed/2026-09-10-1`). A delay beyond the wheel span is no longer masked into an earlier bucket (early misfire at `numWheels==1`, cascade re-process/hang at `numWheels>=2`): `insertEntry` now clamps it to the furthest bucket with the real deadline preserved, and the `collectFromBucket`/`cascadeDown` deadline gate re-defers it until it is in range, so it fires within one tick of its deadline. Constructor now asserts `ticksPerWheel >= 2` and `tickDuration > 0`; the tick thread releases `_tickCvMutex` before `advance()`. Updated §5.2, §6.6, §12 accordingly. |
 | 3.2 | 2026-09-12 | Lifecycle-serialization + schedule/drain-orphan fixes landed (iora `8cb9c31`, trackers `tasks/iora/completed/2026-09-10-6` and `.../2026-09-10-7`). Added an outermost `_lifecycleMutex` serializing `start`/`stop`/`drain`/`reset` (order `_lifecycleMutex -> _wheelMutex -> _poolMutex`; never held during firing or callback-destruction, so the tick-thread `join()` and callback re-entry cannot deadlock). `schedule()` now re-checks `_accepting` under `_wheelMutex` (drain/stop store it false before the lock) -- no more orphaned timer racing shutdown. `reset()` replaced its debug-only `assert(STOPPED)` with a `compare_exchange(STOPPED->RESET)` **silent no-op** (safe under `NDEBUG`); `drain()`'s terminal transition is a conditional `CAS(DRAINING->STOPPED)` (no clobber of a concurrent `stop()+reset()`); `_nextId` is kept **monotonic** across `reset()` (was zeroed) to prevent TimerId aliasing of an in-flight `schedule()`. Updated §6.5 (lifecycle), §8 (thread-safety table, lock ordering, callback re-entry), §11 (design decisions), §12 (limitations: the three lifecycle hazards are RESOLVED). |
 | 3.3 | 2026-10-22 | Section 6.2: no longer claims that `RateLimiterMap` uses the strong self-holding recurring-timer idiom. Since iora f7407fa (tracker 2026-09-10-15) it re-arms through a `weak_ptr<State>` plus `stopping` guard; section 6.2 now describes that form and points to `rate_limiter.md`. `TtlMap` is cited only for the same guard on a `TimerService` periodic timer (it does not re-arm). |
+| 3.4 | 2026-12-12 | Late-fire fix landed (iora `03c8842` + `121d75d`, tracker `tasks/iora/completed/2026-10-19-2`). Two defects made timers fire late. (1) Placement: `insertEntry` divided the tick count down per level and placed at `currentTick + ticks`, which could pick a level-1+ bucket drained up to one level-1 slot *after* the deadline (measured 0.35-0.69 s late for a 3.2 s timer on a 10 ms x 64 wheel). It now picks the last bucket drained at or before the deadline (section 3.2). (2) Time base: `advance()` set `_lastAdvanceTime = now` on every pass, so the part of a tick left over was lost each pass and the wheel fell behind real time. It now moves the base by the whole ticks processed (section 3.6). Updated the contract (section 1), section 2.2, section 3.2, section 3.6 and section 7.3 step 3. |
 
 ---
 
@@ -52,7 +53,7 @@ iora's other timer engine, `core::TimerService` (`core/timer.hpp`), is a single-
 
 - N concurrent timers use **0 file descriptors** (versus one `timerfd` + one `epoll` fd for `TimerService`, regardless of N).
 - Insert / cancel / reschedule are **`O(1)`** with no heap operations and no per-operation syscall.
-- **Tick-granularity contract:** a timer fires within one `tickDuration` of its deadline (at the nearest tick boundary -- typically at or slightly before the deadline, or slightly after under tick drift). Sub-tick precision is not offered.
+- **Tick-granularity contract:** a timer fires within one `tickDuration` of its deadline, at every wheel level, plus the tick thread's own wake-up and scheduling latency. It can fire up to one tick late, because a bucket is processed when its tick ends. It can also fire up to one tick early, because the level-0 due test is `deadline - now < tickDuration`. A delay that is a whole number of ticks, scheduled just after a tick, usually fires about one tick late. Sub-tick precision is not offered.
 - `drain()` fires all *already-expired* pending timers in strict deadline order during graceful shutdown, and cancels those still in the future.
 - An optional `Dispatcher` routes callbacks to an external thread pool, keeping the tick thread unblocked by slow callbacks.
 
@@ -124,7 +125,7 @@ sequenceDiagram
   TW->>Pool: allocEntry() [locks _poolMutex under _wheelMutex]
   Pool-->>TW: TimerEntry* (recycled or new)
   TW->>TW: insertEntry(entry, 500ms)
-  Note over TW: ticks = 500 / tickDuration; pick level; idx = (currentTick + ticks) & _tickMask (in-range; an over-range delay clamps to the furthest bucket -- see 3.2)
+  Note over TW: d = 500 / tickDuration; pick level and span; idx = (currentTick + offset) & _tickMask, offset = last bucket drained at or before the deadline (an over-range delay clamps to the furthest bucket -- see 3.2)
   TW->>Wheel: buckets[idx].pushBack(entry)
   TW->>TW: _entryMap[id] = entry
   TW-->>App: TimerId
@@ -172,35 +173,39 @@ The type is **non-copyable and non-movable** (all four special members are `= de
 
 ### 3.2 Hierarchical cascade -- UP on insert, DOWN on advance
 
-**Insert (promote UP).** `insertEntry(entry, delay)` converts the delay to ticks (`delay.count() / _tickDuration.count()`). A delay of zero or one that rounds to `<= 0` ticks is placed directly in level 0's *current* bucket so it fires on the very next `advance()`. Otherwise the entry is promoted upward while it does not fit in the current level, then placed at its in-range slot -- or, if it is still over-range at the top level, **clamped to the furthest bucket with its deadline preserved**:
+**Insert (promote UP).** `insertEntry(entry, delay)` converts the delay to ticks (`d = delay.count() / _tickDuration.count()`). A delay that rounds to `<= 0` ticks is placed directly in level 0's *current* bucket so it fires on the very next `advance()`. Otherwise the entry is promoted while `d` still covers a whole rotation of the current level. Each level-`L` bucket covers `span = ticksPerWheel^L` level-0 ticks. (Here `span` is the code's name for the width of one bucket. Section 5.1 uses "span" for the range of a whole level.)
 
 ```cpp
+const auto d = static_cast<std::size_t>(ticks);
 std::size_t level = 0;
-auto levelCap = static_cast<std::int64_t>(_ticksPerWheel);
-while (level < _numWheels - 1 && ticks >= levelCap)
+std::size_t span = 1;
+while (level < _numWheels - 1 && d / span >= _ticksPerWheel)
 {
-  ticks /= levelCap;
+  span *= _ticksPerWheel;
   ++level;
 }
-auto& wheel = _wheels[level];
-std::size_t idx;
-if (ticks >= levelCap)
+const std::size_t p = _wheels[0].currentTick & (span - 1);
+std::size_t offset = (p + d + 1) / span - 1;
+if (offset > _tickMask)
 {
-  // Over-range even at the top level: force the FURTHEST bucket (never mask
-  // (currentTick + ticks) & _tickMask into an earlier bucket). deadline is kept;
-  // the deadline gate below re-defers the entry until it is in range.
-  idx = (wheel.currentTick + (_ticksPerWheel - 1)) & _tickMask;
+  // Over-range (top level only): FORCE the furthest bucket; deadline is kept and
+  // the deadline gates re-defer the entry until it is in range.
+  offset = _tickMask;
 }
-else
-{
-  idx = (wheel.currentTick + static_cast<std::size_t>(ticks)) & _tickMask;
-}
+auto &wheel = _wheels[level];
+const std::size_t idx = (wheel.currentTick + offset) & _tickMask;
 entry->wheelLevel = level;
 entry->bucketIndex = idx;
 wheel.buckets[idx].pushBack(entry);
 ```
 
-The entry also records its absolute `deadline` (`Clock::now() + delay`). The lower-order bits discarded by the repeated division are *not* lost information -- they are recovered from `deadline` when the entry cascades down. An over-range entry is deliberately placed far before its deadline; forcing the *furthest* bucket (never `idx` derived from the over-range `ticks`) guarantees `idx != currentTick` for `ticksPerWheel >= 2`, so a re-inserted entry never lands in a bucket being traversed, and the deadline gate re-defers it each span cycle until it converges to its true bucket -- it never fires early or masks into a wrong bucket.
+**Why this offset.** Every level starts at tick 0, and level `L` advances only when level `L-1` wraps. So level `L`'s `currentTick` is `currentTick[0] / span`, and level-`L` bucket `currentTick[L] + k` is drained (cascaded down) in the pass in which level 0's `currentTick` reaches `(currentTick[L] + k + 1) * span`. `p` is the position of level 0 inside the current level-`L` slot. The deadline's own level-0 bucket, `currentTick[0] + d`, is processed in the pass in which level 0's `currentTick` reaches `currentTick[0] + d + 1`. So a level-`L` bucket is drained no later than that pass when `(k + 1) * span <= p + d + 1`. The largest such `k` is `(p + d + 1) / span - 1`: this is why the formula has `+ 1`. The formula picks the **last** level-`L` bucket that is drained no later than the deadline's level-0 bucket. This is the placement invariant: an in-range entry at level 1 or higher is reached at or before its deadline, and less than one `span` early. When it is reached early, the `cascadeDown` deadline gate defers it and re-inserts it lower, so it fires within a tick of its deadline instead of up to a span late. At level 0 (`span == 1`, `p == 0`) the formula is simply `currentTick + d`. Offset 0 at level 1 or higher is that level's *pending* bucket: the next wrap of the level below drains it.
+
+**Precondition.** `_wheelMutex` is held, and `insertEntry` is never called while `collectFromBucket` / `cascadeDown` walk a bucket. Its callers are `schedule`, `reschedule`, and the deferred drain at the end of `advance()`.
+
+**Over-range clamp.** `offset` can exceed `ticksPerWheel - 1` only at the top level (below it the promotion loop keeps it in range). Masking it would fold the entry into an *earlier* bucket. Instead it is clamped to the furthest bucket with its deadline preserved. An over-range entry is deliberately placed far before its deadline; forcing the *furthest* bucket guarantees `idx != currentTick` for `ticksPerWheel >= 2`, so a re-inserted entry never lands in a bucket being traversed, and the deadline gate re-defers it each span cycle until it converges to its true bucket -- it never fires early or masks into a wrong bucket.
+
+The entry also records its absolute `deadline` (`Clock::now() + delay`). The lower-order bits that the coarse placement ignores are *not* lost information -- they are recovered from `deadline` when the entry cascades down.
 
 **Advance (cascade DOWN).** `advance()` processes level 0's current bucket, increments `currentTick`, and when level 0 completes a full revolution (`(currentTick & _tickMask) == 0`) it calls `cascadeDown(1, now, toFire, deferred)`. Level 0's `collectFromBucket` and each level's `cascadeDown` both walk their current bucket through the shared `drainBucket` helper and, for each entry:
 
@@ -255,22 +260,25 @@ The pool grows monotonically -- entries are never `delete`d during normal operat
 
 ### 3.6 Tick-drift catch-up
 
-`advance()` computes how many ticks have elapsed since the previous call and processes all of them in one pass, so a delayed tick thread (GC pause, scheduler jitter, process suspension) does not starve timers:
+`advance()` counts the whole ticks elapsed since its time base `_lastAdvanceTime` and processes all of them in one pass, so a delayed tick thread (GC pause, scheduler jitter, process suspension) does not starve timers. It moves the base by exactly the ticks it processed, so the part of a tick left over (wake latency, pass time) carries into the next pass instead of being lost on every pass:
 
 ```cpp
 std::size_t ticksToProcess = 1;
-if (_lastAdvanceTime != TimePoint{})
+const auto elapsedTicks =
+  (_lastAdvanceTime == TimePoint{}) ? 0 : (now - _lastAdvanceTime) / _tickDuration;
+if (elapsedTicks >= 1)
 {
-  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - _lastAdvanceTime);
-  auto elapsedTicks = elapsed.count() / _tickDuration.count();
-  if (elapsedTicks > 1)
-  {
-    ticksToProcess = static_cast<std::size_t>(elapsedTicks);
-  }
+  ticksToProcess = static_cast<std::size_t>(elapsedTicks);
+  _lastAdvanceTime += elapsedTicks * _tickDuration;
 }
-_lastAdvanceTime = now;
+else
+{
+  _lastAdvanceTime = now;
+}
 for (std::size_t t = 0; t < ticksToProcess; ++t) { /* advance level 0, cascade as needed */ }
 ```
+
+`start()` sets the base to `Clock::now()`. On the tick-thread path `elapsedTicks >= 1` always: `wait_for` waits at least one tick, and the base is never later than the previous pass's `now`. So level 0's `currentTick` lags `now` by less than one tick, and the deferred re-insert by `deadline - now` places each entry at or before its true bucket. Only two cases take the `elapsedTicks == 0` branch, and both are test-only: a manual `advance()` with no time base yet (before `start()`, or after `reset()`), and a manual `advance()` less than one tick after the previous one. The branch processes one tick and sets the base to `now`; the deadline gates still keep any early fire under one tick.
 
 The trade-off: if the thread falls far behind (e.g. the process was suspended for seconds), a single `advance()` fires a burst of callbacks. Collect-then-fire keeps that burst off the lock.
 
@@ -522,7 +530,7 @@ tw.start();                         // reuse the wheel
 - **`reset()` outside `STOPPED` is a safe no-op.** The `compare_exchange(STOPPED -> RESET)` guard makes a non-`STOPPED` `reset()` return without effect in *every* build (including `NDEBUG`), rather than corrupting a running wheel. A restart is therefore `stop()` -> `reset()` -> `start()`.
 - **Do NOT let a `TimingWheelAdapter` outlive its `TimingWheel`.** The adapter holds a bare reference.
 - **Prefer sizing the wheel to cover your longest delay.** An over-range delay (beyond `ticksPerWheel^numWheels * tickDuration`) is handled correctly -- `insertEntry` clamps it to the furthest bucket with the real deadline preserved and the deadline gate re-defers it until it is in range, so it fires within one tick of its deadline, not a whole wheel-span early -- but it re-clamps once per wheel-span cycle, so an appropriately-sized wheel avoids that repeated work. (Fixed 2026-09-11, iora `c7095c6`; previously an over-range delay was masked into an earlier bucket and misfired early, and at `numWheels >= 2` a re-insert into the actively-traversed bucket could hang the cascade under `_wheelMutex`.)
-- **Do NOT block in a callback when no `Dispatcher` is set.** A slow inline callback stalls the tick thread and delays every other timer, compounding drift.
+- **Do NOT block in a callback when no `Dispatcher` is set.** A slow inline callback stalls the tick thread and delays every other timer until the next pass catches up.
 - **Do NOT assume `drain()` completion means dispatched callbacks finished.** With a `Dispatcher`, `drain()` returns after *posting* callbacks; drain your dispatcher separately before destroying their targets (header contract on `drain`).
 
 ---
@@ -555,7 +563,7 @@ tw.start();                         // reuse the wheel
 |---|---|---|---|
 | 1 | Tick thread | `now = Clock::now()` | none |
 | 2 | `advance` | `lock_guard(_wheelMutex)` | `_wheelMutex` held |
-| 3 | `advance` | compute `ticksToProcess` from `now - _lastAdvanceTime`; set `_lastAdvanceTime = now` | `_wheelMutex` held |
+| 3 | `advance` | compute `elapsedTicks = (now - _lastAdvanceTime) / tickDuration` (0 when there is no base yet); if `>= 1`, process that many ticks and advance the base by `elapsedTicks * tickDuration`; otherwise (`elapsedTicks == 0`: no base yet, or a manual advance less than one tick after the last one) process one tick and set the base `= now` | `_wheelMutex` held |
 | 4 | `advance` | for each tick: `collectFromBucket(level0 current)` -> `toFire`; `currentTick++` | `_wheelMutex` held |
 | 5 | `advance` | on level-0 revolution: `cascadeDown(1, now, toFire, deferred)` (recurses on higher revolutions); after the tick loop, drain `deferred` (re-insert staged not-due entries) | `_wheelMutex` held |
 | 6 | `advance` | lock released | released |
