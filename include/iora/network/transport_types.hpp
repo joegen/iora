@@ -378,8 +378,10 @@ static constexpr unsigned kHttpsHostFlags = 0x20u | 0x4u;
 static constexpr unsigned kSipHostFlags = 0x2u | 0x20u;
 
 /// \brief Per-peer opt-in relaxation of kSipHostFlags for trusted wildcard-cert
-/// SIP trunks (e.g. Twilio *.pstn.us1.twilio.com). NO_WILDCARDS is UNSET so
-/// wildcard SANs match; NEVER_CHECK_SUBJECT stays set (SAN-only always).
+/// SIP peers, in either direction: an outbound connect to a trunk (e.g. Twilio
+/// *.pstn.us1.twilio.com) or the inbound client-certificate name check
+/// (TlsConfig::verifyPeerNames). NO_WILDCARDS is UNSET so wildcard SANs match;
+/// NEVER_CHECK_SUBJECT stays set (SAN-only always).
 /// NOTE: NO_PARTIAL_WILDCARDS (0x4) is deliberately NOT set, so this is a MAX-
 /// permissive opt-in — MORE permissive than kHttpsHostFlags (0x24u, which sets
 /// NO_PARTIAL_WILDCARDS to reject partial wildcards): it accepts partial wildcards
@@ -576,6 +578,23 @@ struct TransportConfig
     int minVersion{0}; // 0 = default, use OpenSSL TLS_method(). Non-zero values map to SSL_CTX_set_min_proto_version().
     bool verifyPeer{false};
     int verifyDepth{4};
+    /// serverTls only. Non-empty => an accepted TLS connection succeeds only if
+    /// the peer (client) certificate matches one of these DNS names (any match;
+    /// OpenSSL X509_check_host rules set by verifyPeerNameFlags). Requires
+    /// verifyPeer=true. Each entry is a plain DNS name, compared as written (a
+    /// trailing '.' is not removed): an empty entry, a leading '.' or a '*' fails
+    /// start() with TransportError::Config. Empty (default) => no name check.
+    /// Not used on clientTls: an outbound connection's server identity is
+    /// TlsClientOptions::verifyName.
+    std::vector<std::string> verifyPeerNames;
+    /// x509HostFlags for the verifyPeerNames match: an X509_CHECK_FLAG_* bitmask,
+    /// same encoding as TlsClientOptions::x509HostFlags. Default = kHttpsHostFlags
+    /// (the generic RFC 9525 rule, §6.3): subjectAltName dNSName only, no CN, a
+    /// full-label wildcard covers one left-most label, no partial wildcards. A
+    /// bitmask without X509_CHECK_FLAG_NEVER_CHECK_SUBJECT lets OpenSSL use the CN
+    /// of a certificate that has no dNSName SAN. Read only when verifyPeerNames is
+    /// non-empty.
+    unsigned verifyPeerNameFlags{kHttpsHostFlags};
   };
 
   TlsConfig serverTls;

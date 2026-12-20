@@ -213,9 +213,10 @@ struct TestPki
   X509Ptr caCert;
   std::unique_ptr<TempPem> caFile;
 
-  TestPki() : caKey(genKey()), caCert(nullptr, &::X509_free)
+  explicit TestPki(const std::string &caCn = "iora-test-ca")
+    : caKey(genKey()), caCert(nullptr, &::X509_free)
   {
-    caCert = makeCert(caKey.get(), nullptr, caKey.get(), "iora-test-ca", {}, true,
+    caCert = makeCert(caKey.get(), nullptr, caKey.get(), caCn, {}, true,
                       -3600, 3600 * 24 * 365);
     caFile = std::make_unique<TempPem>(toPemCert(caCert.get()), "ca");
   }
@@ -286,11 +287,15 @@ struct BareTlsServer
   // request with a canned 200 after the handshake. If \p clientCaPath is set,
   // require + verify a client certificate against it (mTLS).
   BareTlsServer(const std::string &certPath, const std::string &keyPath, bool httpMode = false,
-                const std::string &clientCaPath = "")
+                const std::string &clientCaPath = "", int maxVersion = 0)
     : httpRespond(httpMode)
   {
     ctx = ::SSL_CTX_new(::TLS_server_method());
     REQUIRE(ctx != nullptr);
+    if (maxVersion != 0)
+    {
+      REQUIRE(::SSL_CTX_set_max_proto_version(ctx, maxVersion) == 1);
+    }
     REQUIRE(::SSL_CTX_use_certificate_file(ctx, certPath.c_str(), SSL_FILETYPE_PEM) == 1);
     REQUIRE(::SSL_CTX_use_PrivateKey_file(ctx, keyPath.c_str(), SSL_FILETYPE_PEM) == 1);
     if (!clientCaPath.empty())
@@ -796,6 +801,23 @@ TEST_CASE("client-role guard: dual-role server accepts inbound TLS", "[tls][iden
 // test; the client is bare OpenSSL pinned to one TLS version.
 namespace
 {
+TransportConfig makeMtlsServerConfig(const TestPki::Leaf &serverLeaf, const std::string &caFile,
+                                     bool verifyPeer,
+                                     const std::vector<std::string> &names = {},
+                                     unsigned flags = kHttpsHostFlags)
+{
+  TransportConfig cfg{};
+  cfg.serverTls.enabled = true;
+  cfg.serverTls.defaultMode = TlsMode::Server;
+  cfg.serverTls.certFile = serverLeaf.certFile->path;
+  cfg.serverTls.keyFile = serverLeaf.keyFile->path;
+  cfg.serverTls.verifyPeer = verifyPeer;
+  cfg.serverTls.caFile = caFile;
+  cfg.serverTls.verifyPeerNames = names;
+  cfg.serverTls.verifyPeerNameFlags = flags;
+  return cfg;
+}
+
 struct MtlsServer
 {
   std::mutex m;
@@ -807,16 +829,11 @@ struct MtlsServer
   std::uint16_t port{0};
   std::unique_ptr<TcpEngine> tx;
 
-  MtlsServer(const TestPki::Leaf &serverLeaf, const std::string &caFile, bool verifyPeer)
+  MtlsServer(const TestPki::Leaf &serverLeaf, const std::string &caFile, bool verifyPeer,
+             const std::vector<std::string> &names = {}, unsigned flags = kHttpsHostFlags)
   {
-    TransportConfig cfg{};
-    cfg.serverTls.enabled = true;
-    cfg.serverTls.defaultMode = TlsMode::Server;
-    cfg.serverTls.certFile = serverLeaf.certFile->path;
-    cfg.serverTls.keyFile = serverLeaf.keyFile->path;
-    cfg.serverTls.verifyPeer = verifyPeer;
-    cfg.serverTls.caFile = caFile;
-    tx = std::make_unique<TcpEngine>(cfg);
+    tx = std::make_unique<TcpEngine>(
+      makeMtlsServerConfig(serverLeaf, caFile, verifyPeer, names, flags));
     iora::network::detail::EngineBase::Callbacks cbs{};
     cbs.onAccept = [this](SessionId, const TransportAddress &) { accepted++; };
     cbs.onConnect = [this](SessionId, const TransportAddress &) { connects++; };
@@ -1010,6 +1027,65 @@ void expectServerAccepts(int version, MtlsServer &srv, const TestPki::Leaf *clie
   REQUIRE(srv.tlsFailures() == failuresBefore);
   client.closeClean();
 }
+
+constexpr char kClientCertMarker[] = "(client certificate:";
+
+std::string clientCertReason(long verifyError)
+{
+  return std::string(kClientCertMarker) + " " + ::X509_verify_cert_error_string(verifyError) +
+         ")";
+}
+
+// A server-side reject whose close message names the verify error \p verifyError.
+void expectServerRejectsFor(int version, MtlsServer &srv, const TestPki::Leaf *clientLeaf,
+                            long verifyError)
+{
+  expectServerRejects(version, srv, clientLeaf);
+  const auto infos = srv.closeInfoList();
+  CAPTURE(infos[0].message);
+  REQUIRE(infos[0].message.find(clientCertReason(verifyError)) != std::string::npos);
+}
+
+// A server-side reject whose close message carries NO client-certificate suffix.
+void expectServerRejectsNoSuffix(int version, MtlsServer &srv, const TestPki::Leaf *clientLeaf)
+{
+  expectServerRejects(version, srv, clientLeaf);
+  const auto infos = srv.closeInfoList();
+  CAPTURE(infos[0].message);
+  REQUIRE(infos[0].message.find(kClientCertMarker) == std::string::npos);
+}
+
+struct ResumeVariant
+{
+  const char *name;
+  int version;
+  bool noTicket;
+};
+
+// A valid client connects, then resumes its session on a second connection.
+void expectServerResumes(const ResumeVariant &variant, MtlsServer &srv,
+                         const TestPki::Leaf *clientLeaf)
+{
+  BareTlsClient client(variant.version, clientLeaf, variant.noTicket);
+
+  REQUIRE(client.connect(srv.port) == 1);
+  REQUIRE(client.write("ping") == 4);
+  REQUIRE(client.readExact(4) == "ping");
+  std::unique_ptr<SSL_SESSION, decltype(&::SSL_SESSION_free)> saved(
+    ::SSL_get1_session(client.ssl.get()), &::SSL_SESSION_free);
+  REQUIRE(saved != nullptr);
+  REQUIRE(::SSL_SESSION_has_ticket(saved.get()) == (variant.noTicket ? 0 : 1));
+  client.closeClean();
+  REQUIRE(waitFor([&] { return srv.closes.load() == 1; }));
+  REQUIRE(::SSL_SESSION_is_resumable(saved.get()) == 1);
+
+  REQUIRE(client.connect(srv.port, saved.get()) == 1);
+  REQUIRE(::SSL_session_reused(client.ssl.get()) == 1);
+  REQUIRE(client.write("pong") == 4);
+  REQUIRE(client.readExact(4) == "pong");
+  REQUIRE(waitFor([&] { return srv.connects.load() == 2; }));
+  client.closeClean();
+}
 } // namespace
 
 TEST_CASE("server mTLS: no-cert, other-CA and non-clientAuth-EKU clients are rejected",
@@ -1062,39 +1138,257 @@ TEST_CASE("server mTLS: valid client accepted; verifyPeer=false accepts a cert-l
 
 TEST_CASE("server mTLS: a valid client resumes its session", "[tls][mtls]")
 {
-  struct Variant
-  {
-    const char *name;
-    int version;
-    bool noTicket;
-  };
-  const auto variant = GENERATE(Variant{"TLS1.2 session-ID", TLS1_2_VERSION, true},
-                                Variant{"TLS1.2 ticket", TLS1_2_VERSION, false},
-                                Variant{"TLS1.3 ticket", TLS1_3_VERSION, false});
+  const auto variant = GENERATE(ResumeVariant{"TLS1.2 session-ID", TLS1_2_VERSION, true},
+                                ResumeVariant{"TLS1.2 ticket", TLS1_2_VERSION, false},
+                                ResumeVariant{"TLS1.3 ticket", TLS1_3_VERSION, false});
   CAPTURE(variant.name);
   TestPki pki;
   auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
   auto clientLeaf = pki.leaf("iora-client", {"DNS:iora-client"});
   MtlsServer srv(*serverLeaf, pki.caFile->path, /*verifyPeer=*/true);
-  BareTlsClient client(variant.version, clientLeaf.get(), variant.noTicket);
+  expectServerResumes(variant, srv, clientLeaf.get());
+}
 
-  REQUIRE(client.connect(srv.port) == 1);
-  REQUIRE(client.write("ping") == 4);
-  REQUIRE(client.readExact(4) == "ping");
-  std::unique_ptr<SSL_SESSION, decltype(&::SSL_SESSION_free)> saved(
-    ::SSL_get1_session(client.ssl.get()), &::SSL_SESSION_free);
-  REQUIRE(saved != nullptr);
-  REQUIRE(::SSL_SESSION_has_ticket(saved.get()) == (variant.noTicket ? 0 : 1));
-  client.closeClean();
-  REQUIRE(waitFor([&] { return srv.closes.load() == 1; }));
-  REQUIRE(::SSL_SESSION_is_resumable(saved.get()) == 1);
+// ── Server-side client-certificate name check (serverTls.verifyPeerNames). ──────
 
-  REQUIRE(client.connect(srv.port, saved.get()) == 1);
-  REQUIRE(::SSL_session_reused(client.ssl.get()) == 1);
-  REQUIRE(client.write("pong") == 4);
-  REQUIRE(client.readExact(4) == "pong");
-  REQUIRE(waitFor([&] { return srv.connects.load() == 2; }));
-  client.closeClean();
+TEST_CASE("ccnc: name match, mismatch, any-name, case, multi-SAN", "[tls][mtls][ccnc]")
+{
+  const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+  CAPTURE(version);
+  TestPki pki;
+  auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
+  const std::string ca = pki.caFile->path;
+
+  SECTION("T1: matching name accepted")
+  {
+    MtlsServer srv(*serverLeaf, ca, true, {"iora-client"});
+    auto clientLeaf = pki.leaf("iora-client", {"DNS:iora-client"});
+    expectServerAccepts(version, srv, clientLeaf.get());
+  }
+  SECTION("T2: same-CA certificate for another name rejected with the reason")
+  {
+    MtlsServer srv(*serverLeaf, ca, true, {"iora-client"});
+    auto otherLeaf = pki.leaf("other-client", {"DNS:other-client"});
+    expectServerRejectsFor(version, srv, otherLeaf.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+  }
+  SECTION("T3: any configured name matches, not only the last one")
+  {
+    MtlsServer srv(*serverLeaf, ca, true, {"iora-client", "zz.example.test"});
+    auto clientLeaf = pki.leaf("iora-client", {"DNS:iora-client"});
+    expectServerAccepts(version, srv, clientLeaf.get());
+  }
+  SECTION("T4: names compare case-insensitively")
+  {
+    MtlsServer srv(*serverLeaf, ca, true, {"IORA-Client.Example.Test"});
+    auto clientLeaf = pki.leaf("iora-client", {"DNS:iora-client.example.test"});
+    expectServerAccepts(version, srv, clientLeaf.get());
+  }
+  SECTION("T13: multi-SAN certificate matches on a later SAN")
+  {
+    auto multiLeaf = pki.leaf("multi", {"DNS:a.example.test", "DNS:b.example.test",
+                                        "DNS:c.example.test"});
+    SECTION("names {c.example.test} accepted")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"c.example.test"});
+      expectServerAccepts(version, srv, multiLeaf.get());
+    }
+    SECTION("names {d.example.test} rejected")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"d.example.test"});
+      expectServerRejectsFor(version, srv, multiLeaf.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+    }
+  }
+}
+
+TEST_CASE("ccnc: CN-only and wildcard certificates", "[tls][mtls][ccnc]")
+{
+  const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+  CAPTURE(version);
+  TestPki pki;
+  auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
+  const std::string ca = pki.caFile->path;
+  auto wildLeaf = pki.leaf("wild", {"DNS:*.example.test"});
+
+  SECTION("T5: CN-only certificate never matches, even when the CN equals the name")
+  {
+    MtlsServer srv(*serverLeaf, ca, true, {"iora-client"});
+    auto cnOnly = pki.leaf("iora-client", {});
+    expectServerRejectsFor(version, srv, cnOnly.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+  }
+  SECTION("T6: default flags, wildcard covers one left-most label")
+  {
+    SECTION("a.example.test accepted")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"a.example.test"});
+      expectServerAccepts(version, srv, wildLeaf.get());
+    }
+    SECTION("a.b.example.test rejected")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"a.b.example.test"});
+      expectServerRejectsFor(version, srv, wildLeaf.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+    }
+    SECTION("example.test rejected")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"example.test"});
+      expectServerRejectsFor(version, srv, wildLeaf.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+    }
+    SECTION("partial wildcard b*.example.test rejected")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"bx.example.test"});
+      auto partial = pki.leaf("partial", {"DNS:b*.example.test"});
+      expectServerRejectsFor(version, srv, partial.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+    }
+  }
+  SECTION("T7: the configured flags reach the accepted connection")
+  {
+    SECTION("kSipHostFlags rejects a wildcard certificate")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"a.example.test"}, kSipHostFlags);
+      expectServerRejectsFor(version, srv, wildLeaf.get(), X509_V_ERR_HOSTNAME_MISMATCH);
+    }
+    SECTION("kSipHostFlagsAllowWildcards accepts it")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"a.example.test"}, kSipHostFlagsAllowWildcards);
+      expectServerAccepts(version, srv, wildLeaf.get());
+    }
+  }
+}
+
+TEST_CASE("ccnc: reason suffix on empty list, no-cert and chain failures",
+          "[tls][mtls][ccnc]")
+{
+  const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+  CAPTURE(version);
+  TestPki pki;
+  auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
+  const std::string ca = pki.caFile->path;
+
+  SECTION("T8: empty list accepts any name; other-CA reject has no suffix")
+  {
+    SECTION("any name accepted")
+    {
+      MtlsServer srv(*serverLeaf, ca, true);
+      auto anyLeaf = pki.leaf("anything", {"DNS:anything"});
+      expectServerAccepts(version, srv, anyLeaf.get());
+    }
+    SECTION("other-CA reject")
+    {
+      MtlsServer srv(*serverLeaf, ca, true);
+      TestPki otherPki;
+      auto otherLeaf = otherPki.leaf("iora-client", {"DNS:iora-client"});
+      expectServerRejectsNoSuffix(version, srv, otherLeaf.get());
+    }
+  }
+  SECTION("T11: no-cert client on a names-configured listener has no suffix")
+  {
+    MtlsServer srv(*serverLeaf, ca, true, {"iora-client"});
+    expectServerRejectsNoSuffix(version, srv, nullptr);
+  }
+  SECTION("T14: chain and purpose errors are reported before the name check")
+  {
+    SECTION("other CA")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"iora-client"});
+      TestPki otherPki("iora-other-ca");
+      auto otherLeaf = otherPki.leaf("iora-client", {"DNS:iora-client"});
+      expectServerRejectsFor(version, srv, otherLeaf.get(),
+                             X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+    }
+    SECTION("extendedKeyUsage without clientAuth")
+    {
+      MtlsServer srv(*serverLeaf, ca, true, {"iora-client"});
+      auto serverOnly = pki.leaf("iora-client", {"DNS:iora-client"}, -3600, 3600 * 24 * 365,
+                                 nullptr, nullptr, "serverAuth");
+      expectServerRejectsFor(version, srv, serverOnly.get(), X509_V_ERR_INVALID_PURPOSE);
+    }
+  }
+}
+
+TEST_CASE("ccnc: invalid name lists fail start with a Config error", "[tls][mtls][ccnc]")
+{
+  TestPki pki;
+  auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
+  const std::string ca = pki.caFile->path;
+
+  struct Row
+  {
+    const char *label;
+    bool verifyPeer;
+    std::vector<std::string> names;
+    const char *expected;
+  };
+  const auto row = GENERATE_COPY(
+    Row{"names without verifyPeer", false, {"iora-client"}, "serverTls.verifyPeerNames"},
+    Row{"empty entry", true, {""}, "serverTls.verifyPeerNames[0]"},
+    Row{"empty second entry", true, {"ok.example", ""}, "serverTls.verifyPeerNames[1]"},
+    Row{"leading dot", true, {".example.test"}, "serverTls.verifyPeerNames[0]"},
+    Row{"full wildcard", true, {"*.example.test"}, "serverTls.verifyPeerNames[0]"},
+    Row{"partial wildcard second entry", true, {"ok.example", "sip*.example.test"},
+        "serverTls.verifyPeerNames[1]"},
+    Row{"embedded NUL second entry", true, {"ok.example", std::string("bad.example\0x", 13)},
+        "serverTls.verifyPeerNames[1]"});
+  CAPTURE(row.label);
+
+  TcpEngine eng(makeMtlsServerConfig(*serverLeaf, ca, row.verifyPeer, row.names));
+  auto r = eng.start();
+  REQUIRE(r.isErr());
+  CAPTURE(r.error().message);
+  REQUIRE(r.error().code == TransportError::Config);
+  REQUIRE(r.error().message.find(row.expected) != std::string::npos);
+}
+
+TEST_CASE("ccnc: a matching client resumes with names set", "[tls][mtls][ccnc]")
+{
+  const auto variant = GENERATE(ResumeVariant{"TLS1.2 session-ID", TLS1_2_VERSION, true},
+                                ResumeVariant{"TLS1.2 ticket", TLS1_2_VERSION, false},
+                                ResumeVariant{"TLS1.3 ticket", TLS1_3_VERSION, false});
+  CAPTURE(variant.name);
+  TestPki pki;
+  auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
+  auto clientLeaf = pki.leaf("iora-client", {"DNS:iora-client"});
+  MtlsServer srv(*serverLeaf, pki.caFile->path, true, {"iora-client"}, kSipHostFlags);
+  expectServerResumes(variant, srv, clientLeaf.get());
+  REQUIRE(srv.tlsFailures() == 0);
+}
+
+TEST_CASE("ccnc: outbound failure on a names-configured dual-role engine has no suffix",
+          "[tls][identity][ccnc]")
+{
+  const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+  CAPTURE(version);
+  TestPki pki;
+  auto serverLeaf = pki.leaf("iora-server", {"DNS:iora-server", "IP:127.0.0.1"});
+  auto peerLeaf = pki.leaf("example.com", {"DNS:example.com"});
+  BareTlsServer peer(peerLeaf->certFile->path, peerLeaf->keyFile->path, false, "",
+                     version == TLS1_2_VERSION ? TLS1_2_VERSION : 0);
+  peer.start();
+
+  TransportConfig cfg =
+    makeMtlsServerConfig(*serverLeaf, pki.caFile->path, true, {"iora-client"});
+  cfg.protocol = Protocol::TCP;
+  cfg.clientTls.enabled = true;
+  cfg.clientTls.defaultMode = TlsMode::Client;
+  cfg.clientTls.verifyPeer = true;
+  cfg.clientTls.caFile = pki.caFile->path;
+  if (version == TLS1_3_VERSION)
+  {
+    cfg.clientTls.minVersion = TLS1_3_VERSION;
+  }
+  auto engine = Transport::tcp(std::move(cfg));
+
+  REQUIRE(engine->start().isOk());
+
+  // A failed connectSync hands the engine's close reason to its caller as the result
+  // and suppresses the global onClose (transport_impl.hpp onClose sync-connect path),
+  // so the result IS the close info.
+  auto r = engine->connectSync("127.0.0.1", peer.port, TlsMode::Client,
+                               httpsOpts("wrong.example"), 5000ms);
+  REQUIRE(r.isErr());
+  CAPTURE(r.error().message);
+  REQUIRE(r.error().code == TransportError::TLSHandshake);
+  REQUIRE(r.error().sysErrno == 0);
+  REQUIRE(r.error().message.find(kClientCertMarker) == std::string::npos);
+  engine->stop();
 }
 
 // cert-chain presentation (SERVER): an iora LISTENER whose cert file holds

@@ -3247,7 +3247,18 @@ private:
 
     bool unexpectedEof = false;
     const unsigned long e = drainSslErrors(unexpectedEof);
-    failHandshake(s, sslFailureMessage(errc, e, hsErrno),
+    std::string failureMessage = sslFailureMessage(errc, e, hsErrno);
+    if (s->tlsMode == TlsMode::Server && !_config.serverTls.verifyPeerNames.empty())
+    {
+      const long vr = ::SSL_get_verify_result(s->ssl);
+      if (vr != X509_V_OK)
+      {
+        failureMessage += " (client certificate: ";
+        failureMessage += ::X509_verify_cert_error_string(vr);
+        failureMessage += ")";
+      }
+    }
+    failHandshake(s, failureMessage,
                   handshakeFailureErrno(errc, hsErrno, e, unexpectedEof), static_cast<int>(e));
     return false;
   }
@@ -4230,6 +4241,48 @@ private:
       if (_config.serverTls.verifyDepth > 0)
       {
         ::SSL_CTX_set_verify_depth(_sslSrv, _config.serverTls.verifyDepth);
+      }
+      if (!_config.serverTls.verifyPeerNames.empty())
+      {
+        const auto &names = _config.serverTls.verifyPeerNames;
+        if (!_config.serverTls.verifyPeer)
+        {
+          const std::string msg = "serverTls.verifyPeerNames set without verifyPeer";
+          setLastFatal(IoResult::failure(TransportError::Config, msg));
+          err(TransportError::Config, msg);
+          return false;
+        }
+        X509_VERIFY_PARAM *param = ::SSL_CTX_get0_param(_sslSrv);
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+          const std::string &name = names[i];
+          const char *problem = nullptr;
+          if (name.empty())
+          {
+            problem = " is empty";
+          }
+          else if (name.front() == '.')
+          {
+            problem = " starts with '.'";
+          }
+          else if (name.find('*') != std::string::npos)
+          {
+            problem = " contains '*'";
+          }
+          else if (::X509_VERIFY_PARAM_add1_host(param, name.data(), name.size()) != 1)
+          {
+            problem = ": cannot add name";
+          }
+          if (problem != nullptr)
+          {
+            const std::string msg =
+              "serverTls.verifyPeerNames[" + std::to_string(i) + "]" + problem;
+            setLastFatal(IoResult::failure(TransportError::Config, msg));
+            err(TransportError::Config, msg);
+            return false;
+          }
+        }
+        ::X509_VERIFY_PARAM_set_hostflags(param, _config.serverTls.verifyPeerNameFlags);
       }
       applyTls12Floor(_sslSrv, _config.serverTls.minVersion);
       if (!_config.serverTls.alpn.empty())
