@@ -592,8 +592,9 @@ struct TransportConfig
     /// (the generic RFC 9525 rule, §6.3): subjectAltName dNSName only, no CN, a
     /// full-label wildcard covers one left-most label, no partial wildcards. A
     /// bitmask without X509_CHECK_FLAG_NEVER_CHECK_SUBJECT lets OpenSSL use the CN
-    /// of a certificate that has no dNSName SAN. Read only when verifyPeerNames is
-    /// non-empty.
+    /// of a certificate that has no dNSName SAN, or of any certificate when
+    /// X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT is also set. Read only when
+    /// verifyPeerNames is non-empty.
     unsigned verifyPeerNameFlags{kHttpsHostFlags};
   };
 
