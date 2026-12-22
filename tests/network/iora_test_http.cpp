@@ -150,6 +150,25 @@ TEST_CASE("HttpClient and WebhookServer integration tests")
 #include <thread>
 #include <unistd.h>
 
+namespace
+{
+/// The two ways HttpClient reports a peer that accepts and closes at once. The close arrives before
+/// the request is sent (HttpRequestNotSentError, but not a connect or lease timeout) or after it
+/// (the response never comes).
+bool isPeerCloseError(const std::exception &e)
+{
+  using namespace iora::network;
+  if (dynamic_cast<const HttpConnectTimeoutError *>(&e) ||
+      dynamic_cast<const HttpLeaseAcquireTimeoutError *>(&e))
+  {
+    return false;
+  }
+  return dynamic_cast<const HttpRequestNotSentError *>(&e) != nullptr ||
+         std::string(e.what()).rfind("Connection closed before receiving complete HTTP response",
+                                     0) == 0;
+}
+} // namespace
+
 TEST_CASE("HTTP Client BSD Socket Timeout Tests", "[http][timeout][bsd]")
 {
   using namespace iora::network;
@@ -299,12 +318,8 @@ TEST_CASE("HTTP Client BSD Socket Timeout Tests", "[http][timeout][bsd]")
       // Should fail almost immediately (within 1 second)
       REQUIRE(elapsed.count() < 1000);
 
-      std::string error = e.what();
-      // Check that it's a connection/disconnect error
-      bool isDisconnect = (error.find("closed") != std::string::npos) ||
-                          (error.find("Connection") != std::string::npos) ||
-                          (error.find("disconnect") != std::string::npos);
-      REQUIRE(isDisconnect);
+      INFO("error: " << e.what());
+      REQUIRE(isPeerCloseError(e));
       disconnected = true;
     }
 
@@ -567,12 +582,8 @@ TEST_CASE("HTTPS Client BSD Socket Timeout Tests with TLS", "[https][timeout][bs
       // Should fail within 2 seconds (TLS handshake + disconnect)
       REQUIRE(elapsed.count() < 2000);
 
-      std::string error = e.what();
-      bool isDisconnect = (error.find("closed") != std::string::npos) ||
-                          (error.find("Connection") != std::string::npos) ||
-                          (error.find("disconnect") != std::string::npos) ||
-                          (error.find("TLS") != std::string::npos);
-      REQUIRE(isDisconnect);
+      INFO("error: " << e.what());
+      REQUIRE(isPeerCloseError(e));
       disconnected = true;
     }
 
@@ -626,9 +637,6 @@ TEST_CASE("HTTPS Client BSD Socket Timeout Tests with TLS", "[https][timeout][bs
     REQUIRE(refused);
   }
 }
-
-constexpr const char *TEST_CERT_PATH = "/workspace/iora/tests/tls-certs/test_tls_cert.pem";
-constexpr const char *TEST_KEY_PATH = "/workspace/iora/tests/tls-certs/test_tls_key.pem";
 
 TEST_CASE("WebhookServer TLS (SSL) basic functionality", "[webhookserver][tls]")
 {
