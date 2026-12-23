@@ -19,6 +19,7 @@
 #define CATCH_CONFIG_MAIN
 #include "test_helpers.hpp"
 #include <catch2/catch.hpp>
+#include "iora_test_net_utils.hpp" // after Catch2: it uses REQUIRE/FAIL
 
 #include <iora/network/http_client.hpp>
 #include <iora/network/transport_impl.hpp>
@@ -564,22 +565,16 @@ TEST_CASE("cancel on a reused cached connection", "[cancel][cache-hit]")
 // HttpClientCancelledError (the pre-send generic-catch retype; validates the
 // M-8 drain bound: cancelInFlight does NOT wake a connect-parked request, it
 // unwinds on its own connectTimeout and is then reclassified as cancelled
-// because _closing is set (the pre-send generic-catch retype). 192.0.2.1
-// (RFC 5737 TEST-NET-1, non-routable) black-holes the SYN so connectSync parks
-// until connectTimeout — verified on this host (a loopback dead port instead
-// fast-refuses and would not exercise the parked path).
+// because _closing is set (the pre-send generic-catch retype)). A SilentEndpoint drops the
+// SYN, so connectSync parks until connectTimeout (a refusing port would not park it).
 // ---------------------------------------------------------------------------
 TEST_CASE("cancel while parked in connectSync is bounded and cancelled", "[cancel][connect]")
 {
-  // CI NOTE: this case requires 192.0.2.1 to black-hole the SYN (connect hangs
-  // to connectTimeout). Do NOT add a null-route or REJECT rule for 192.0.2.1 /
-  // RFC 5737 TEST-NET-1 on the test host, or the connect would fast-fail before
-  // the cancel lands and the request would surface as a (retryable) not-sent
-  // error instead of the cancellation this case verifies.
+  testnet::SilentEndpoint silent;
   HttpClient::Config cfg;
   cfg.connectTimeout = 1000ms;
   HttpClient client(cfg);
-  const std::string url = "http://192.0.2.1:80/rpc"; // non-routable -> connect hangs
+  const std::string url = silent.url("http", "/rpc");
 
   std::atomic<bool> cancelled{false};
   std::atomic<bool> otherThrow{false};

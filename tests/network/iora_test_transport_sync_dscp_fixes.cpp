@@ -161,20 +161,21 @@ TEST_CASE("C2: maxPendingSyncOps rejects excess sync ops (connectSync)", "[trans
   auto t = Transport::tcp(std::move(cfg));
   REQUIRE(t->start().isOk());
 
+  testnet::SilentEndpoint silent;
   std::atomic<bool> parked{false};
   std::atomic<bool> firstDone{false};
   std::thread first(
     [&]
     {
       parked = true;
-      auto r = t->connectSync("192.0.2.1", 9, TlsMode::None, 4000ms); // RFC 5737 unroutable
+      auto r = t->connectSync("127.0.0.1", silent.port(), TlsMode::None, 4000ms);
       (void)r;
       firstDone = true;
     });
   REQUIRE(waitFor([&] { return parked.load(); }));
   std::this_thread::sleep_for(150ms);
 
-  auto second = t->connectSync("192.0.2.1", 9, TlsMode::None, 4000ms);
+  auto second = t->connectSync("127.0.0.1", silent.port(), TlsMode::None, 4000ms);
   REQUIRE(second.isErr());
   REQUIRE(second.error().code == TransportError::TooManyPendingSyncOps);
 

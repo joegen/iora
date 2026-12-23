@@ -11,6 +11,8 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <stdexcept>
 #include <string>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -20,6 +22,7 @@
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace testnet
 {
@@ -400,6 +403,57 @@ public:
 private:
   std::uint16_t _port{0}; // MUST precede _fd (see ctor note)
   ScopedFd _fd;
+};
+
+/// \brief A TCP endpoint on 127.0.0.1 that never answers: a listener whose accept queue is full, so
+/// the kernel drops the SYN of a further connect() and it stays in progress until its own timeout.
+/// Needs no route to an outside address. Throws when the queue cannot be filled, so a test never
+/// runs against an endpoint that answers. Declare it at a scope that outlives the connect.
+class SilentEndpoint
+{
+public:
+  // NOTE: _port MUST be declared before _listener (see RefusingEndpoint).
+  SilentEndpoint() : _listener(bindLoopbackV4Ephemeral(SOCK_STREAM, _port))
+  {
+    if (::listen(_listener.get(), 0) != 0)
+    {
+      throw std::system_error(errno, std::generic_category(), "SilentEndpoint: listen");
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(_port);
+    for (int i = 0; i < 8; ++i)
+    {
+      ScopedFd filler(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
+      if (filler.get() < 0)
+      {
+        throw std::system_error(errno, std::generic_category(), "SilentEndpoint: socket");
+      }
+      (void)::connect(filler.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+      pollfd pfd{filler.get(), POLLOUT, 0};
+      if (::poll(&pfd, 1, 200) == 0)
+      {
+        return; // this connect got no answer: the queue is full
+      }
+      _fillers.push_back(std::move(filler));
+    }
+    throw std::runtime_error("SilentEndpoint: the accept queue did not fill");
+  }
+
+  SilentEndpoint(const SilentEndpoint &) = delete;
+  SilentEndpoint &operator=(const SilentEndpoint &) = delete;
+
+  std::uint16_t port() const { return _port; }
+  std::string url(const std::string &scheme, const std::string &path) const
+  {
+    return scheme + "://127.0.0.1:" + std::to_string(_port) + path;
+  }
+
+private:
+  std::uint16_t _port{0}; // MUST precede _listener
+  ScopedFd _listener;
+  std::vector<ScopedFd> _fillers;
 };
 
 /// \brief A RefusingEndpoint that refuses on BOTH loopback families at one port: a

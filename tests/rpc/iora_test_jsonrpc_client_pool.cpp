@@ -4542,14 +4542,10 @@ TEST_CASE("task-7.1a: requestTimeout reaches HttpClient (below the response dela
 }
 
 // task-7.1a — connectionTimeout reaches HttpClient END-TO-END through the DEFAULT
-// factory (cpp17 R1-M1). Connect to a NON-ROUTABLE address (192.0.2.1, RFC 5737
-// TEST-NET-1) whose SYN is black-holed, so connect blocks until connectTimeout.
-// The black-holed SYN gives a clean discriminator: mapped -> ~50 ms; unmapped -> the
-// HttpClient 2000 ms default. Assert the failure lands well under 1 s.
-// (Verified 2026-09-02 that this host black-holes a non-routable SYN; if a future
-// host fast-refuses it — ENETUNREACH/ECONNREFUSED — this discriminator collapses
-// and would need revisiting.)
-TEST_CASE("task-7.1a: connectionTimeout reaches HttpClient (non-routable connect times out fast)",
+// factory (cpp17 R1-M1). Connect to a testnet::SilentEndpoint, which drops the SYN, so connect
+// blocks until connectTimeout: mapped -> ~50 ms; unmapped -> the HttpClient 2000 ms default.
+// Assert the failure lands well under 1 s.
+TEST_CASE("task-7.1a: connectionTimeout reaches HttpClient (a silent connect times out fast)",
           "[jsonrpc][pool][phase7][derivedconfig]")
 {
   iora::core::ThreadPool pool(2, 2, std::chrono::seconds(1));
@@ -4558,7 +4554,8 @@ TEST_CASE("task-7.1a: connectionTimeout reaches HttpClient (non-routable connect
   cfg.maxRetries = 0;
   cfg.connectionTimeout = std::chrono::milliseconds(50); // mapped -> ~50 ms connect budget
   JsonRpcClient client(pool, cfg);
-  const std::string ep = "http://192.0.2.1:80/rpc";
+  testnet::SilentEndpoint silent;
+  const std::string ep = silent.url("http", "/rpc");
 
   bool threw = false;
   const auto t0 = std::chrono::steady_clock::now();
@@ -4575,11 +4572,7 @@ TEST_CASE("task-7.1a: connectionTimeout reaches HttpClient (non-routable connect
   // Mapped 50 ms vs the unmapped 2000 ms default — reverting the connectTimeout
   // mapping pushes this well past 1 s and fails the bound.
   REQUIRE(elapsed < std::chrono::seconds(1));
-  // cpp17 R2-L1: the LOWER bound guards against a host that FAST-REFUSES
-  // 192.0.2.1 (ENETUNREACH/ECONNREFUSED in ~0 ms) rather than black-holing the
-  // SYN — there the discriminator is inert, and without this the test would go
-  // vacuously green. A black-holing host consumes the full ~50 ms budget, so
-  // elapsed >= 25 ms; a fast-refuse host trips this loudly instead.
+  // The LOWER bound proves the connect really waited for its budget (it was not refused).
   REQUIRE(elapsed >= std::chrono::milliseconds(25));
 }
 
@@ -5909,15 +5902,10 @@ TEST_CASE("task-7.8 (R3-L1): a single-call RemoteError whose message contains 't
 // paths. DQ-2 scope_out: a DNS/RESOLUTION failure surfaces as TransportError::Resolve
 // and is deliberately NOT counted here.
 //
-// All connect-timeout cases use 192.0.2.1 (RFC 5737 TEST-NET-1): a non-routable SYN
-// is black-holed, so the attempt ends on whichever connect-timeout producer fires
-// first (both are armed with the same budget): the connectSync deadline
-// (TransportError::Timeout) or the engine connect watchdog (TransportError::Connect +
-// ETIMEDOUT). Both classify as a connect timeout. If a future host FAST-REFUSES
-// 192.0.2.1 (ENETUNREACH/ECONNREFUSED) the outcome is TransportError::Connect with a
-// non-ETIMEDOUT errno and timeoutRequests would read 0 — the ==1 asserts then fail
-// LOUDLY rather than going vacuously green (same host assumption the task-7.1a
-// black-hole test documents, verified 2026-09-02).
+// All connect-timeout cases use testnet::SilentEndpoint (a full accept queue drops the SYN),
+// so the attempt ends on whichever connect-timeout producer fires first (both are armed with
+// the same budget): the connectSync deadline (TransportError::Timeout) or the engine connect
+// watchdog (TransportError::Connect + ETIMEDOUT). Both classify as a connect timeout.
 //
 // KNOWN LIMITATIONS (verified during the steps-4-8 review, recorded here so the
 // coverage boundary is explicit rather than silently absent):
@@ -5925,7 +5913,7 @@ TEST_CASE("task-7.8 (R3-L1): a single-call RemoteError whose message contains 't
 //     counted: the connectSync wait_for deadline (transport_impl.hpp,
 //     TransportError::Timeout), the tcp_engine connect watchdog (tcp_engine.hpp via
 //     onClose, TransportError::Connect + ETIMEDOUT) and the tcp_engine handshake
-//     watchdog (TransportError::TLSHandshake + ETIMEDOUT). The 192.0.2.1 black-hole
+//     watchdog (TransportError::TLSHandshake + ETIMEDOUT). The SilentEndpoint
 //     races the first two (same budget). The watchdog path is forced
 //     deterministically at the transport layer (engine connectTimeout < connectSync
 //     timeout) in tests/network/iora_test_tcp_setup_close_codes.cpp, which also pins
@@ -5959,12 +5947,6 @@ TEST_CASE("task-7.8 (R3-L1): a single-call RemoteError whose message contains 't
 //     transport/resolver seam, tracked as backlog 2026-09-03-5; until then 2.4 carries
 //     the invariant.
 // =========================================================================
-
-// The two black-hole endpoints (RFC 5737 TEST-NET-1). Co-located with the assumption
-// documented above so the single value a maintainer edits, if that host ever stops
-// black-holing, sits next to the rationale (simplification steps-4-8 LOW-2).
-static constexpr const char *kBlackHoleHttpEp = "http://192.0.2.1:80/rpc";
-static constexpr const char *kBlackHoleHttpsEp = "https://192.0.2.1:443/rpc";
 
 // Shared type-probe: call the endpoint and classify the thrown exception's dynamic
 // type in the test TU (the existing typed-timeout classifier already relies on this
@@ -6010,7 +5992,8 @@ TEST_CASE("2026-09-03-3: a single-call connect timeout increments timeoutRequest
   cfg.connectionTimeout = std::chrono::milliseconds(50); // mapped -> ~50 ms connect budget
   JsonRpcClient client(pool, cfg);
 
-  const ConnectThrowProbe p = probeConnectThrow(client, kBlackHoleHttpEp);
+  testnet::SilentEndpoint silent;
+  const ConnectThrowProbe p = probeConnectThrow(client, silent.url("http", "/rpc"));
   REQUIRE(p.threw);
   REQUIRE(p.isConnectTimeout);         // typed as a connect timeout
   REQUIRE(p.isNotSent);                // still provably-not-sent -> retry semantics intact
@@ -6030,7 +6013,8 @@ TEST_CASE("2026-09-03-3: a batch connect timeout increments timeoutRequests (sha
   cfg.maxRetries = 0;
   cfg.connectionTimeout = std::chrono::milliseconds(50);
   JsonRpcClient client(pool, cfg);
-  const std::string ep = kBlackHoleHttpEp;
+  testnet::SilentEndpoint silent;
+  const std::string ep = silent.url("http", "/rpc");
 
   std::vector<iora::rpc::BatchItem> items;
   items.emplace_back("ping", iora::parsers::Json::object(), static_cast<std::uint64_t>(1));
@@ -6109,7 +6093,8 @@ TEST_CASE("2026-09-03-3 (M-2): a connect timeout is retried and counted once at 
   cfg.initialRetryDelay = std::chrono::milliseconds(1);
   cfg.connectionTimeout = std::chrono::milliseconds(50);
   JsonRpcClient client(pool, cfg);
-  const std::string ep = kBlackHoleHttpEp;
+  testnet::SilentEndpoint silent;
+  const std::string ep = silent.url("http", "/rpc");
 
   REQUIRE_THROWS(client.call(ep, "ping"));
   const auto s = client.getStats();
@@ -6126,7 +6111,7 @@ TEST_CASE("2026-09-03-3 (M-2): a connect timeout is retried and counted once at 
 // 2.4 (refusal -> TransportError::Connect); a Resolve-specific assertion awaits the
 // injectable transport seam tracked as backlog 2026-09-03-5.
 
-// 2.7 (web L-1) — an https connect timeout is also counted. 192.0.2.1:443 black-holes
+// 2.7 (web L-1) — an https connect timeout is also counted. The endpoint drops
 // the SYN, so connectSync (which for https spans TCP + TLS handshake) unwinds on its
 // deadline as TransportError::Timeout before any TLS bytes flow. This confirms https
 // connect timeouts reach the metric. A pure TLS-handshake STALL is also counted for
@@ -6142,7 +6127,8 @@ TEST_CASE("2026-09-03-3 (L-1): an https connect timeout increments timeoutReques
   cfg.maxRetries = 0;
   cfg.connectionTimeout = std::chrono::milliseconds(50);
   JsonRpcClient client(pool, cfg);
-  const std::string ep = kBlackHoleHttpsEp;
+  testnet::SilentEndpoint silent;
+  const std::string ep = silent.url("https", "/rpc");
 
   REQUIRE_THROWS(client.call(ep, "ping"));
   const auto s = client.getStats();

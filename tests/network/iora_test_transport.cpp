@@ -949,12 +949,13 @@ TEST_CASE("connectSync blocks until handshake completes", "[transport][connectSy
   server->stop();
 }
 
-TEST_CASE("connectSync timeout on unreachable host", "[transport][connectSync]")
+TEST_CASE("connectSync timeout on a silent host", "[transport][connectSync]")
 {
   auto client = Transport::tcp();
   REQUIRE(client->start().isOk());
 
-  auto result = client->connectSync("10.254.254.254", 9999, TlsMode::None, 500ms);
+  testnet::SilentEndpoint silent;
+  auto result = client->connectSync("127.0.0.1", silent.port(), TlsMode::None, 500ms);
   REQUIRE(result.isErr());
   REQUIRE(result.error().code == TransportError::Timeout);
 
