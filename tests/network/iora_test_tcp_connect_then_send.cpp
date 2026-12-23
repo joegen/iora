@@ -175,8 +175,8 @@ TEST_CASE("unknown and closed sids still get the synchronous error", "[tcp][conn
 
   SECTION("refused sid (pre-insert terminal)")
   {
-    auto deadPort = testnet::getFreePortTCP();
-    auto cr = client.tx->connect("127.0.0.1", deadPort, TlsMode::None);
+    testnet::RefusingEndpoint refuser;
+    auto cr = client.tx->connect("127.0.0.1", refuser.port(), TlsMode::None);
     REQUIRE(cr.isOk());
     REQUIRE(waitFor([&] { return client.closesFor(cr.value()) == 1; }));
     REQUIRE(client.closeInfo(cr.value()).code == TransportError::Connect);
@@ -418,7 +418,8 @@ TEST_CASE("registry empty after a refused connect", "[tcp][registry]")
 {
   Client client;
   REQUIRE(client.tx->start().isOk());
-  auto cr = client.tx->connect("127.0.0.1", testnet::getFreePortTCP(), TlsMode::None);
+  testnet::RefusingEndpoint refuser;
+  auto cr = client.tx->connect("127.0.0.1", refuser.port(), TlsMode::None);
   REQUIRE(cr.isOk());
   REQUIRE(waitFor([&] { return client.closesFor(cr.value()) == 1; }));
   REQUIRE(TA::connectingCount(*client.tx) == 0);

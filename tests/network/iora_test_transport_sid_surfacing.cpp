@@ -117,11 +117,10 @@ TEST_CASE("TCP connectWith to a dead port delivers the connect terminal to the r
   Client client(false);
   REQUIRE(client.tx->start().isOk());
 
-  // Deterministic refusal: a free port with nothing listening → ECONNREFUSED.
-  const std::uint16_t deadPort = testnet::getFreePortTCP();
+  testnet::RefusingEndpoint refuser; // bound, not listening: every connect gets ECONNREFUSED
   SessionId sid = client.tx->allocateSid();
   // client.onClose was installed at construction — i.e. registered BEFORE connectWith().
-  auto cr = client.tx->connectWith(sid, "127.0.0.1", deadPort, TlsMode::None, {});
+  auto cr = client.tx->connectWith(sid, "127.0.0.1", refuser.port(), TlsMode::None, {});
   REQUIRE(cr.isOk());
   REQUIRE(cr.value() == sid); // the caller's registered sid is the one that connects
 
@@ -136,7 +135,7 @@ TEST_CASE("TCP connectWith issued FROM the I/O thread: mint publishes nothing, c
 {
   Client client(false);
   REQUIRE(client.tx->start().isOk());
-  const std::uint16_t deadPort = testnet::getFreePortTCP();
+  testnet::RefusingEndpoint refuser;
 
   std::size_t connectingAfterAllocate = 99;
   std::size_t connectingAfterConnectWith = 99;
@@ -150,7 +149,7 @@ TEST_CASE("TCP connectWith issued FROM the I/O thread: mint publishes nothing, c
                   {
                     sid = client.tx->allocateSid();
                     connectingAfterAllocate = TA::connectingCount(*client.tx); // DP-SS1 -> 0
-                    auto cr = client.tx->connectWith(sid, "127.0.0.1", deadPort, TlsMode::None, {});
+                    auto cr = client.tx->connectWith(sid, "127.0.0.1", refuser.port(), TlsMode::None, {});
                     connectWithOk = cr.isOk();
                     connectingAfterConnectWith = TA::connectingCount(*client.tx); // DP-SS2 -> 1
                   }));
@@ -197,9 +196,9 @@ TEST_CASE("TCP connectWith on a failed enqueue returns err, rolls _connecting ba
   REQUIRE(client.tx->start().isOk());
   TA::injectEnqueueFailure(*client.tx, true);
 
-  const std::uint16_t deadPort = testnet::getFreePortTCP();
+  testnet::RefusingEndpoint refuser;
   SessionId sid = client.tx->allocateSid();
-  auto cr = client.tx->connectWith(sid, "127.0.0.1", deadPort, TlsMode::None, {});
+  auto cr = client.tx->connectWith(sid, "127.0.0.1", refuser.port(), TlsMode::None, {});
   REQUIRE_FALSE(cr.isOk());                         // err returned to the caller
   REQUIRE(TA::connectingCount(*client.tx) == 0);    // DP-SS4: reservation rolled back
   // No Connect Cmd was queued, so no terminal can fire for this sid (err XOR onClose).
@@ -340,8 +339,8 @@ TEST_CASE("network::Transport delegates allocateSid()/connectWith() to the TCP e
   REQUIRE(sid != 0);
   REQUIRE_FALSE(tx->send(sid, bv("x", 1))); // send before connectWith rejected
 
-  const std::uint16_t deadPort = testnet::getFreePortTCP();
-  auto cr = tx->connectWith(sid, "127.0.0.1", deadPort, TlsMode::None, {});
+  testnet::RefusingEndpoint refuser;
+  auto cr = tx->connectWith(sid, "127.0.0.1", refuser.port(), TlsMode::None, {});
   REQUIRE(cr.isOk());
   REQUIRE(cr.value() == sid);
   REQUIRE(waitFor([&] { return closeCount.load() >= 1; }));
