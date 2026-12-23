@@ -28,6 +28,7 @@
 #include "transport_test_seam.hpp" // S-3 custom-deleter seam (C1-CLOSED observation)
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -322,25 +323,63 @@ void s3b_destroy_during_park_stress()
   }
 }
 
+/// A loopback listener whose accept queue is full: a further connect gets no answer. (The Catch2
+/// tests use testnet::SilentEndpoint; this program has no Catch2.)
+struct SilentListener
+{
+  std::uint16_t port{0};
+  std::vector<int> fds;
+
+  SilentListener()
+  {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(addr);
+    fds.push_back(::socket(AF_INET, SOCK_STREAM, 0));
+    CHECK(::bind(fds[0], reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    CHECK(::getsockname(fds[0], reinterpret_cast<sockaddr *>(&addr), &len) == 0);
+    CHECK(::listen(fds[0], 0) == 0);
+    port = ntohs(addr.sin_port);
+    bool full = false;
+    for (int i = 0; i < 8 && !full; ++i)
+    {
+      fds.push_back(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
+      (void)::connect(fds.back(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+      pollfd pfd{fds.back(), POLLOUT, 0};
+      full = ::poll(&pfd, 1, 200) == 0;
+    }
+    CHECK(full);
+  }
+  ~SilentListener()
+  {
+    for (int fd : fds)
+    {
+      ::close(fd);
+    }
+  }
+};
+
 // S3c: STRESS — destroy the Transport while a connectSync is parked (connecting
 // to a non-accepting / slow peer). The teardown handshake must wait the
 // connectSync out (activeConnects gate); ASan must report NO use-after-free.
 void s3c_connect_during_teardown_stress()
 {
+  SilentListener silent;
   for (int i = 0; i < 80; ++i)
   {
     auto t = Transport::tcp(TransportConfig{});
     CHECK(t->start().isOk());
 
-    // Connect to a port with no listener -> connectSync parks until timeout.
+    // Connect to a listener that never answers -> connectSync parks until timeout.
     std::atomic<bool> launched{false};
     std::thread w(
       [&]
       {
         launched = true;
-        // 192.0.2.1 (TEST-NET-1) blackholes the SYN -> connectSync stays PARKED
-        // for the full timeout, reliably exercising the activeConnects gate. M-1.
-        auto r = t->connectSync("192.0.2.1", 80, TlsMode::None, 3000ms);
+        // The full accept queue drops the SYN -> connectSync stays PARKED for the full
+        // timeout, reliably exercising the activeConnects gate. M-1.
+        auto r = t->connectSync("127.0.0.1", silent.port, TlsMode::None, 3000ms);
         CHECK(r.isErr()); // ShuttingDown / Timeout — never UAF/crash
       });
     while (!launched)
@@ -483,7 +522,7 @@ void s6_gc_during_flush()
 // S3e: connectSync concurrent with a reference drop (safe stress). NOTE on the
 // entry-fence (INV-8): the *parked-connect* fence (a parked connectSync's
 // predicate re-checking shuttingDown) is reliably covered by s3c
-// (destroy-during-parked-connect, 192.0.2.1). A *fresh* connectSync hitting the
+// (destroy-during-parked-connect). A *fresh* connectSync hitting the
 // fence after teardown began is NOT cleanly testable via the public API: the
 // object must be alive to call connectSync, but shuttingDown is only set by
 // ~Transport, which then frees the object — calling connectSync after that is a

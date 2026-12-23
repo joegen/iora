@@ -22,6 +22,7 @@
 #define CATCH_CONFIG_MAIN
 #include "test_helpers.hpp"
 #include <catch2/catch.hpp>
+#include "iora_test_net_utils.hpp" // after Catch2: it uses REQUIRE/FAIL
 
 #include <iora/network/http_client.hpp>
 
@@ -231,6 +232,8 @@ TEST_CASE("parseUrl treats an out-of-range dotted quad as a reg-name, not an IP 
           "[http][parseurl][H1]")
 {
   HttpClient client(cfg());
+  // A closed local port: the name lookup fails here and never reaches a real DNS server.
+  client.setDnsServers({"127.0.0.1:" + std::to_string(testnet::getFreePortUDP())});
   try
   {
     client.get("http://999.999.999.999/");

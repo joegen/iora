@@ -20,6 +20,8 @@
 #include <condition_variable>
 #include <functional>
 #include <memory>
+#include <cstring>
+#include <iostream>
 #include <mutex>
 #include <queue>
 #include <random>
@@ -154,6 +156,7 @@ private:
   std::atomic<bool> running_{false};
 
   // Server threads
+  std::string lastError_;
   std::thread udpServerThread_;
   std::thread tcpServerThread_;
 
@@ -233,10 +236,14 @@ public:
     }
     catch (const std::exception &e)
     {
-      running_.store(false);
+      // The UDP thread can already run when the TCP bind fails: stop and join it, or the
+      // destructor of a joinable std::thread would call std::terminate.
+      stop();
+      lastError_ = e.what();
+      std::cerr << "MockDnsServer: start failed: " << lastError_ << std::endl;
       if (config_.enableLogging)
       {
-        logQuery("Failed to start MockDnsServer: " + std::string(e.what()));
+        logQuery("Failed to start MockDnsServer: " + lastError_);
       }
       return false;
     }
@@ -282,6 +289,9 @@ public:
       }
     }
   }
+
+  /// \brief Why the last start() returned false (empty when it did not fail)
+  const std::string &lastError() const { return lastError_; }
 
   /// \brief Set wire-format response for a query name
   void setWireResponse(const std::string &name, const WireResponse &response)

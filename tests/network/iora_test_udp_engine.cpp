@@ -45,6 +45,8 @@ struct UdpFixture
   // runs on the engine I/O thread where Catch2 macros are UB (issue #99), so it
   // records here and the MAIN thread asserts REQUIRE_FALSE(f.sendFailed).
   std::atomic<bool> sendFailed{false};
+  // Echo sends the server has finished (counted after sendFailed is written).
+  std::atomic<int> echoSends{0};
   std::atomic<int> acceptCount{0};
   std::atomic<int> connectCount{0};
   // Host of the last onConnect address; written on the I/O thread BEFORE connectCount++, so a
@@ -178,6 +180,7 @@ struct UdpFixture
         {
           sendFailed.store(true);
         }
+        echoSends++;
       }
       if (sid == clientSid)
       {
@@ -2749,9 +2752,8 @@ TEST_CASE("UDP multiple listeners", "[udp][multi-listener]")
   REQUIRE(stats.accepted == 3);
   REQUIRE(stats.connected == 3);
 
-  // The echo send runs later in onData than the counter waited on above, so give
-  // the I/O thread time to execute it before reading sendFailed.
-  std::this_thread::sleep_for(100ms);
+  // The echo send runs later in onData than the counter waited on above.
+  REQUIRE(f.waitForCount(f.echoSends, 3));
   REQUIRE_FALSE(f.sendFailed); // server-side echo send succeeded (recorded off-thread)
   f.tx.stop();
 }
@@ -2956,10 +2958,11 @@ TEST_CASE("UDP self-loopback via listener", "[udp][loopback][via]")
     REQUIRE(f.receivedData[0] == msg);
   }
 
-  // The echo send runs later in onData than the dataCount wait above, so give the
-  // I/O thread time to execute it before reading sendFailed.
-  std::this_thread::sleep_for(100ms);
-  REQUIRE_FALSE(f.sendFailed); // server-side echo send succeeded (recorded off-thread)
+  // The datagram comes from the connected session's own peer address, so it arrives on that
+  // session: no session is accepted, and the fixture's server echo does not run.
+  REQUIRE(f.waitFor(f.clientGotEcho)); // set when data arrives on the connected session
+  REQUIRE(f.acceptCount == 0);
+  REQUIRE(f.echoSends == 0);
   f.tx.stop();
 }
 
