@@ -10,7 +10,9 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -103,6 +105,52 @@ TEST_CASE("External log handler", "[logger][external]")
     REQUIRE(capturedLogs[1].level == iora::core::Logger::Level::Info);
     REQUIRE(capturedLogs[1].rawMessage == "Async info message");
 
+    capturedLogs.clear();
+  }
+
+  SECTION("Async mode without flush(): the worker delivers one thread's messages in order")
+  {
+    {
+      std::lock_guard<std::mutex> lock(capturedLogsMutex);
+      capturedLogs.clear();
+    }
+    iora::core::Logger::init(iora::core::Logger::Level::Debug, "", true);
+    iora::core::Logger::setExternalHandler(externalLogHandler);
+
+    constexpr std::size_t kMessages = 200;
+    for (std::size_t i = 0; i < kMessages; ++i)
+    {
+      const std::string text = "ordered message " + std::to_string(i);
+      if (i % 2 == 0)
+      {
+        iora::core::Logger::debug(text);
+      }
+      else
+      {
+        iora::core::Logger::info(text);
+      }
+    }
+
+    // No flush() and no shutdown() before the checks: each would deliver next to the worker.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::vector<LogCapture> delivered;
+    while (delivered.size() < kMessages && std::chrono::steady_clock::now() < deadline)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      std::lock_guard<std::mutex> lock(capturedLogsMutex);
+      delivered = capturedLogs;
+    }
+    iora::core::Logger::clearExternalHandler();
+    iora::core::Logger::shutdown();
+
+    REQUIRE(delivered.size() == kMessages);
+    for (std::size_t i = 0; i < kMessages; ++i)
+    {
+      INFO("message " << i);
+      REQUIRE(delivered[i].rawMessage == "ordered message " + std::to_string(i));
+      REQUIRE(delivered[i].level == (i % 2 == 0 ? iora::core::Logger::Level::Debug
+                                                : iora::core::Logger::Level::Info));
+    }
     capturedLogs.clear();
   }
 
