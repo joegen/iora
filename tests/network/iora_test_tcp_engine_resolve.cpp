@@ -24,6 +24,7 @@
 #include "iora/network/detail/tcp_engine.hpp"
 #include "iora_test_net_utils.hpp"
 #include "resolve_stall_harness.hpp"
+#include "tcp_connect_test_fixtures.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -84,6 +85,19 @@ struct ResolveFixture
       closeCount++;
     };
     tx->setCallbacks(cbs);
+  }
+
+  // tx is declared before the members its callbacks write to: join the I/O thread
+  // here, also when a failed REQUIRE skips the stop() at the end of a test.
+  ~ResolveFixture() noexcept
+  {
+    try
+    {
+      tx->stop();
+    }
+    catch (...)
+    {
+    }
   }
 
   bool waitFor(std::function<bool()> cond, std::chrono::milliseconds timeout = 2000ms)
@@ -318,4 +332,72 @@ TEST_CASE("TCP named-host TLS connect reaches SSL setup with the host (F1-no-reg
   CHECK(f.connectCount == 0); // handshake never completed against a non-TLS peer
 
   f.tx->stop();
+}
+
+// maxSessions on the connect path for a host name
+// (architecture/iora/tcp_connect_session_cap.json; the other SC-T rows are in
+// iora_test_tcp_engine.cpp).
+
+TEST_CASE("SC-T2 TCP connect to a name at maxSessions is refused after its lookup",
+          "[tcp][resolve][limits][connect-cap][isolated]")
+{
+  tcptest::SinkServer b;
+  tcptest::RawListener a;
+  tcptest::Client c(false,
+                    [](TransportConfig &cfg)
+                    {
+                      cfg.maxSessions = 1;
+                      cfg.resolveTimeout = 30000ms;
+                    });
+  REQUIRE(c.tx->start().isOk());
+  const auto open = c.tx->connect("127.0.0.1", a.port, TlsMode::None);
+  REQUIRE(open.isOk());
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 1; }));
+
+  resolvetest::PoolStall stall;
+  stall.occupyWorkers();
+  const auto refused = c.tx->connect("localhost", b.port, TlsMode::None);
+  REQUIRE(refused.isOk());
+  REQUIRE(c.tx->send(refused.value(), "early", 5)); // buffered behind the lookup, then dropped
+  REQUIRE(tcptest::pendingConnectCount(*c.tx) == 1);
+  REQUIRE(c.closesFor(refused.value()) == 0);
+  stall.release();
+  tcptest::requireRefusedAtCap(c, refused.value());
+
+  c.tx->close(open.value());
+  tcptest::requireOnlyMarkerReaches(c, b, "localhost");
+  REQUIRE(c.stopAndCountCloses(refused.value()) == 1);
+  CHECK(c.tx->getStats().sessionsPeak == 1);
+}
+
+TEST_CASE("SC-T8 maxSessions counts when the lookup has ended, not when connect() is called",
+          "[tcp][resolve][limits][connect-cap][isolated]")
+{
+  tcptest::SinkServer b;
+  tcptest::RawListener a;
+  tcptest::Client c(false,
+                    [](TransportConfig &cfg)
+                    {
+                      cfg.maxSessions = 1;
+                      cfg.resolveTimeout = 30000ms;
+                    });
+  REQUIRE(c.tx->start().isOk());
+
+  resolvetest::PoolStall stall;
+  stall.occupyWorkers();
+  const auto refused = c.tx->connect("localhost", b.port, TlsMode::None);
+  REQUIRE(refused.isOk());
+  REQUIRE(tcptest::pendingConnectCount(*c.tx) == 1);
+  REQUIRE(c.tx->getStats().sessionsCurrent == 0);
+  const auto open = c.tx->connect("127.0.0.1", a.port, TlsMode::None);
+  REQUIRE(open.isOk());
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 1; }));
+  REQUIRE(tcptest::pendingConnectCount(*c.tx) == 1);
+  stall.release();
+  tcptest::requireRefusedAtCap(c, refused.value());
+
+  c.tx->close(open.value());
+  tcptest::requireOnlyMarkerReaches(c, b, "localhost");
+  REQUIRE(c.stopAndCountCloses(refused.value()) == 1);
+  CHECK(c.tx->getStats().sessionsPeak == 1);
 }

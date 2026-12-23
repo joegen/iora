@@ -2312,7 +2312,7 @@ private:
       // peer controls the size of, so an unbounded session count makes every
       // per-session memory cap meaningless in aggregate — the real ceiling would
       // be the process fd limit. Mirrors the UDP engine's cap; 0 means unlimited.
-      if (_config.maxSessions && _atomicStats.sessionsCurrent.load(std::memory_order_relaxed) >= _config.maxSessions)
+      if (sessionCapReached())
       {
         ::close(cfd);
         err(TransportError::Accept, "maxSessions reached; connection rejected");
@@ -2680,6 +2680,15 @@ private:
   bool connectFromAddrsImpl(const ConnectReq &cr, addrinfo *res, std::deque<ByteBuffer> &&buffered,
                             bool setupOverflowed, bool viaResume)
   {
+    // Before ::socket(): no fd, SSL object or timer has to be undone.
+    if (sessionCapReached())
+    {
+      preInsertTerminal(cr.sid,
+                        TransportErrorInfo{TransportError::ResourceLimit, "session cap reached"});
+      err(TransportError::ResourceLimit, "maxSessions reached; connect rejected");
+      return false;
+    }
+
     std::string ps = std::to_string(cr.port);
 
     // Declared BEFORE `held` so the Session outlives it on unwind (held.release()
@@ -4048,6 +4057,16 @@ private:
         continue;
       }
     }
+  }
+
+  /// \brief True when the session cap is reached. Accepted and outgoing sessions
+  /// share one count, so sizing maxSessions must account for both. Called only on
+  /// the I/O thread, the only thread that changes sessionsCurrent, so a check and
+  /// the bumpSess() that follows it cannot interleave with another session.
+  bool sessionCapReached() const
+  {
+    return _config.maxSessions &&
+           _atomicStats.sessionsCurrent.load(std::memory_order_relaxed) >= _config.maxSessions;
   }
 
   void bumpSess()

@@ -2,6 +2,7 @@
 #include <catch2/catch.hpp>
 #include "iora/network/detail/tcp_engine.hpp"
 #include "iora_test_net_utils.hpp"
+#include "network/tcp_connect_test_fixtures.hpp"
 #include "network/tcp_engine_test_access.hpp"
 #include "test_helpers.hpp"
 #include <algorithm>
@@ -1178,6 +1179,161 @@ TEST_CASE("maxSessions of 0 means unlimited on TCP", "[tcp][limits]")
     ::close(fd);
   }
   e.tx->stop();
+}
+
+// ============================================================================
+// TransportConfig::maxSessions on the CONNECT path
+// (architecture/iora/tcp_connect_session_cap.json, rows SC-T*; the rows with a
+// host name are in iora_test_tcp_engine_resolve.cpp). Accepted and outgoing
+// sessions share one count, so the engine under test never connects to itself.
+// ============================================================================
+
+TEST_CASE("SC-T1 TCP connect at maxSessions is refused before a socket is created",
+          "[tcp][limits][connect-cap]")
+{
+  tcptest::SinkServer b;
+  tcptest::RawListener a;
+  tcptest::Client c(false, [](TransportConfig &cfg) { cfg.maxSessions = 1; });
+  REQUIRE(c.tx->start().isOk());
+  const auto open = c.tx->connect("127.0.0.1", a.port, TlsMode::None);
+  REQUIRE(open.isOk());
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 1; }));
+
+  const auto refused = c.tx->connect("127.0.0.1", b.port, TlsMode::None);
+  REQUIRE(refused.isOk());
+  tcptest::requireRefusedAtCap(c, refused.value());
+  TransportError sendCode = TransportError::None;
+  c.tx->sendAsync(refused.value(), "x", 1,
+                  [&](SessionId, const iora::network::SendResult &r)
+                  {
+                    if (r.isErr())
+                    {
+                      sendCode = r.error().code;
+                    }
+                  });
+  CHECK(sendCode == TransportError::NotConnected);
+
+  c.tx->close(open.value());
+  tcptest::requireOnlyMarkerReaches(c, b);
+  REQUIRE(c.stopAndCountCloses(refused.value()) == 1);
+  CHECK(c.tx->getStats().sessionsPeak == 1);
+  // onClose comes before onError, so the count is final only after stop().
+  CHECK(c.errorCount == 1);
+  CHECK(c.hasError(TransportError::ResourceLimit, "maxSessions reached; connect rejected"));
+}
+
+TEST_CASE("SC-T3 TLS connect at maxSessions is refused while the only session is in its handshake",
+          "[tcp][tls][limits][connect-cap]")
+{
+  tcptest::SinkServer b;
+  tcptest::RawListener a;
+  tcptest::Client c(true, [](TransportConfig &cfg) { cfg.maxSessions = 1; });
+  REQUIRE(c.tx->start().isOk());
+  const auto open = c.tx->connect("127.0.0.1", a.port, TlsMode::Client);
+  REQUIRE(open.isOk());
+  const testnet::ScopedFd accepted(tcptest::acceptWithin(a.fd, 2000ms));
+  REQUIRE(accepted.get() >= 0);
+  REQUIRE(tcptest::waitFor(
+    [&]
+    {
+      unsigned char first = 0;
+      return ::recv(accepted.get(), &first, 1, MSG_PEEK | MSG_DONTWAIT) == 1 && first == 0x16;
+    })); // a TLS handshake record: the ClientHello
+  REQUIRE(c.connectCount == 0);
+  REQUIRE(c.tx->getStats().sessionsCurrent == 1);
+
+  const auto refused = c.tx->connect("127.0.0.1", b.port, TlsMode::Client);
+  REQUIRE(refused.isOk());
+  REQUIRE(tcptest::waitFor([&] { return c.closesFor(refused.value()) == 1; }, 2000ms));
+  tcptest::requireRefusedAtCap(c, refused.value());
+  CHECK(c.closesFor(open.value()) == 0);
+
+  c.tx->close(open.value());
+  tcptest::requireOnlyMarkerReaches(c, b);
+  REQUIRE(c.stopAndCountCloses(refused.value()) == 1);
+  CHECK(c.tx->getStats().sessionsPeak == 1);
+}
+
+TEST_CASE("SC-T4 a closed session frees its slot for the next connect",
+          "[tcp][limits][connect-cap]")
+{
+  tcptest::RawListener a;
+  tcptest::Client c(false, [](TransportConfig &cfg) { cfg.maxSessions = 1; });
+  REQUIRE(c.tx->start().isOk());
+  const auto first = c.tx->connect("127.0.0.1", a.port, TlsMode::None);
+  REQUIRE(first.isOk());
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 1; }));
+  c.tx->close(first.value());
+  REQUIRE(tcptest::waitFor([&] { return c.closesFor(first.value()) == 1; }));
+
+  const auto second = c.tx->connect("127.0.0.1", a.port, TlsMode::None);
+  REQUIRE(second.isOk());
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 2; }));
+  CHECK(c.closesFor(second.value()) == 0);
+}
+
+TEST_CASE("SC-T5 maxSessions of 0 never refuses a TCP connect", "[tcp][limits][connect-cap]")
+{
+  tcptest::RawListener a;
+  tcptest::Client c;
+  REQUIRE(c.cfg.maxSessions == 0);
+  REQUIRE(c.tx->start().isOk());
+  for (int i = 0; i < 5; ++i)
+  {
+    REQUIRE(c.tx->connect("127.0.0.1", a.port, TlsMode::None).isOk());
+  }
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 5; }));
+  CHECK(c.tx->getStats().sessionsCurrent == 5);
+  CHECK(c.errorCount == 0);
+  CHECK(c.closeCount == 0);
+}
+
+TEST_CASE("SC-T7 connects queued before start() cannot pass maxSessions together",
+          "[tcp][limits][connect-cap]")
+{
+  tcptest::SinkServer b;
+  tcptest::RawListener a;
+  tcptest::Client c(false, [](TransportConfig &cfg) { cfg.maxSessions = 1; });
+  const auto open = c.tx->connect("127.0.0.1", a.port, TlsMode::None);
+  const auto refused1 = c.tx->connect("127.0.0.1", b.port, TlsMode::None);
+  const auto refused2 = c.tx->connect("127.0.0.1", b.port, TlsMode::None);
+  REQUIRE(open.isOk());
+  REQUIRE(refused1.isOk());
+  REQUIRE(refused2.isOk());
+  REQUIRE(c.tx->start().isOk());
+
+  tcptest::requireRefusedAtCap(c, refused1.value());
+  tcptest::requireRefusedAtCap(c, refused2.value());
+  REQUIRE(tcptest::waitFor([&] { return c.connectCount == 1; }));
+  CHECK(c.closesFor(open.value()) == 0);
+
+  c.tx->close(open.value());
+  tcptest::requireOnlyMarkerReaches(c, b);
+  REQUIRE(c.stopAndCountCloses(refused1.value()) == 1);
+  REQUIRE(c.closesFor(refused2.value()) == 1);
+  CHECK(c.tx->getStats().sessionsPeak == 1);
+}
+
+TEST_CASE("SC-T9 an accepted session uses the slot of an outgoing one",
+          "[tcp][limits][connect-cap]")
+{
+  tcptest::SinkServer b;
+  tcptest::Client c(false, [](TransportConfig &cfg) { cfg.maxSessions = 1; });
+  REQUIRE(c.tx->start().isOk());
+  const auto port = testnet::getFreePortTCP();
+  REQUIRE(c.tx->addListener("127.0.0.1", port, TlsMode::None).isOk());
+  testnet::ScopedFd raw(testnet::connectLoopbackTcp(port));
+  REQUIRE(raw.get() >= 0);
+  REQUIRE(tcptest::waitFor([&] { return c.tx->getStats().accepted == 1; }));
+
+  const auto refused = c.tx->connect("127.0.0.1", b.port, TlsMode::None);
+  REQUIRE(refused.isOk());
+  tcptest::requireRefusedAtCap(c, refused.value());
+
+  raw = testnet::ScopedFd();
+  tcptest::requireOnlyMarkerReaches(c, b);
+  REQUIRE(c.stopAndCountCloses(refused.value()) == 1);
+  CHECK(c.tx->getStats().sessionsPeak == 1);
 }
 
 TEST_CASE("TCP full exchange echoes (positive control for the half-close pin)",

@@ -72,18 +72,16 @@ enum class TransportError
   ShuttingDown,   // Transport is being torn down; sync op released without completing
   TooManyPendingSyncOps, // Concurrent parked sync ops reached maxPendingSyncOps
   // Local CONNECTION-ADMISSION exhaustion: a new session was refused because a
-  // local admission limit (maxSessions now; fd/memory later) was reached. This is
+  // local admission limit (maxSessions, or an fd/memory limit) was reached. This is
   // NOT a per-target transport failure (Connect/Resolve) and NOT a misconfiguration
   // (Config). It is distinct from the resource-flavored siblings above
   // (WriteBackpressure / BufferOverflow / TooManyPendingSyncOps), which concern an
   // ESTABLISHED session's data plane, not session admission. SIP consumers map this
-  // to 503 Service Unavailable + a bounded Retry-After WITHOUT RFC 3263 failover
-  // (a local, sheddable condition; see iora_sip transport session-cap handling).
-  // EMISSION SCOPE (2026-09-16): currently emitted by the UDP engine's cap sites
-  // (client connect() and connectViaListener). The TCP/TLS engine also enforces
-  // maxSessions but still reports its accept-time rejection via TransportError::Accept;
-  // migrating the TCP/TLS cap sites to this discriminator is a tracked follow-on
-  // (coding_trackers tasks/iora/backlog/2026-09-16-2).
+  // to 503 Service Unavailable + a bounded Retry-After (a local, sheddable
+  // condition); a request that has more servers to try can still go to the next one.
+  // EMISSION SCOPE: the outgoing paths of both engines (UDP connect() and
+  // connectViaListener, TCP/TLS connect()). The TCP/TLS accept path reports its
+  // rejection as TransportError::Accept: there is no SessionId for it.
   // Appended before Unknown to preserve existing enum ordinals (some operator-facing
   // logs stringify static_cast<int>(code)). NOTE: both append-before-Unknown (as
   // ResourceLimit above) and append-after-Unknown (as NotConnected below) preserve
@@ -284,7 +282,8 @@ struct TransportAddress
 ///   - Connect: the TCP phase failed (sysErrno != 0); a connect timeout reports
 ///     ETIMEDOUT.
 ///   - ResourceLimit: local resource exhaustion before the connect was issued
-///     (socket() EMFILE/ENFILE/ENOBUFS/ENOMEM, connect() EADDRNOTAVAIL; errno kept).
+///     (socket() EMFILE/ENFILE/ENOBUFS/ENOMEM, connect() EADDRNOTAVAIL; errno kept),
+///     or maxSessions reached (sysErrno 0).
 ///   - TLSHandshake + ETIMEDOUT: handshake timeout.
 ///   - TLSHandshake + ECONNRESET/EPIPE/...: transport abort (SSL_ERROR_SYSCALL errno).
 ///   - TLSHandshake + ECONNABORTED: EOF without an alert.
@@ -551,8 +550,9 @@ struct TransportConfig
 
   /// \brief Maximum concurrent sessions; 0 means unlimited.
   ///
-  /// Enforced by BOTH the UDP and TCP/TLS engines (the TCP engine rejects the
-  /// accepted fd once the cap is reached). It is the only bound on aggregate
+  /// Enforced by BOTH the UDP and TCP/TLS engines. Accepted and outgoing sessions
+  /// share one count. At the cap the TCP/TLS engine closes an accepted fd, and an
+  /// outgoing connect() ends with onClose(ResourceLimit). It is the only bound on aggregate
   /// per-session receive memory, so leaving it at 0 on a stream transport means
   /// the effective ceiling is the process fd limit.
   std::size_t maxSessions{0};
