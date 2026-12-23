@@ -22,6 +22,7 @@
 
 #define CATCH_CONFIG_MAIN
 #include <catch2/catch.hpp>
+#include "iora_test_net_utils.hpp" // after Catch2: it uses REQUIRE/FAIL
 
 #include "dns_transport_test_access.hpp" // shared white-box seam (SM-M1)
 
@@ -150,28 +151,31 @@ TEST_CASE("dns close-robustness L-3: peer-recreated session buffers without a se
 
 // L-3 evict + reconnect: on a stale cached session (mapped sid == failedSid), evict the
 // three per-session maps and reconnect a fresh session, buffering the query. Requires a
-// STARTED transport so connect() succeeds; a black-hole server keeps the fresh session
-// from completing/draining, so the assertions read stable synchronous state.
+// STARTED transport so connect() succeeds; the server is a bound local UDP socket that never
+// answers, so the fresh session stays open while the assertions read it.
 TEST_CASE("dns close-robustness L-3: evicts the stale session and reconnects a fresh one",
           "[dns][close-robustness]")
 {
   DnsConfig cfg;
-  cfg.servers.push_back(iora::network::dns::DnsServer::fromString("192.0.2.1:53")); // TEST-NET-1
+  std::uint16_t port = 0;
+  const testnet::ScopedFd silent = testnet::bindLoopbackV4Ephemeral(SOCK_DGRAM, port);
+  cfg.servers.push_back(
+    iora::network::dns::DnsServer::fromString("127.0.0.1:" + std::to_string(port)));
   auto t = std::make_shared<DnsTransport>(cfg);
   t->start();
 
-  Access::putSession(*t, /*isTcp=*/false, /*stale=*/7, "192.0.2.1", 53);
-  Access::registerPending(*t, 302, "192.0.2.1", 53);
-  Access::setSentSession(*t, 302, "192.0.2.1", 53, /*sid=*/7, /*isTcp=*/false);
+  Access::putSession(*t, /*isTcp=*/false, /*stale=*/7, "127.0.0.1", port);
+  Access::registerPending(*t, 302, "127.0.0.1", port);
+  Access::setSentSession(*t, 302, "127.0.0.1", port, /*sid=*/7, /*isTcp=*/false);
 
-  CHECK(Access::reconnectStale(*t, 302, "192.0.2.1", 53, /*failedSid=*/7, /*isTcp=*/false));
-  const SessionId newSid = Access::serverSessionSid(*t, "192.0.2.1", 53, /*isTcp=*/false);
+  CHECK(Access::reconnectStale(*t, 302, "127.0.0.1", port, /*failedSid=*/7, /*isTcp=*/false));
+  const SessionId newSid = Access::serverSessionSid(*t, "127.0.0.1", port, /*isTcp=*/false);
   CHECK(newSid != 0); // a session is mapped
   CHECK(newSid != 7); // and it is a FRESH one, not the evicted stale sid
   // Rebound for M-1 (a STABLE fact -- unlike _pendingOnConnect, which the started
   // transport's async handleConnect may already have drained; the deterministic
   // buffering check lives in the peer-recreated case, which uses no real I/O thread).
-  CHECK(Access::sentSessionMatches(*t, 302, "192.0.2.1", 53, newSid, /*isTcp=*/false));
+  CHECK(Access::sentSessionMatches(*t, 302, "127.0.0.1", port, newSid, /*isTcp=*/false));
 
   t->stop();
 }
@@ -249,30 +253,33 @@ TEST_CASE("dns close-robustness L-3: peer-recreated already-connected session is
 // returns false must drive sendUdpQuery's full path -- L-3 reconnect then FALL THROUGH to
 // the shared scheduleQueryTimeout tail (exactly one timeout; no early-return -> no hang;
 // no recursive sendUdpQuery -> no double-schedule) -- and must not throw. Needs a started
-// transport; a black-hole server keeps the fresh session from completing.
+// transport; the server is a bound local UDP socket that never answers.
 TEST_CASE("dns close-robustness L-3: cached-connected send-fail reconnects with one timeout",
           "[dns][close-robustness]")
 {
   DnsConfig cfg;
-  cfg.servers.push_back(iora::network::dns::DnsServer::fromString("192.0.2.1:53")); // TEST-NET-1
+  std::uint16_t port = 0;
+  const testnet::ScopedFd silent = testnet::bindLoopbackV4Ephemeral(SOCK_DGRAM, port);
+  cfg.servers.push_back(
+    iora::network::dns::DnsServer::fromString("127.0.0.1:" + std::to_string(port)));
   auto t = std::make_shared<DnsTransport>(cfg);
   t->start();
 
   // A cached, already-connected sid the engine does not know -> udp->send() returns false
   // (a NON-empty payload avoids the engine's n==0 short-circuit), so sendUdpQuery takes the
   // send()==false -> L-3 path through its shared scheduleQueryTimeout tail.
-  Access::putSession(*t, /*isTcp=*/false, /*staleSid=*/7, "192.0.2.1", 53);
+  Access::putSession(*t, /*isTcp=*/false, /*staleSid=*/7, "127.0.0.1", port);
   Access::markConnected(*t, /*isTcp=*/false, /*sid=*/7);
-  Access::registerPendingWithData(*t, 500, "192.0.2.1", 53, {0x12, 0x34});
-  Access::setSentSession(*t, 500, "192.0.2.1", 53, /*sid=*/7, /*isTcp=*/false);
+  Access::registerPendingWithData(*t, 500, "127.0.0.1", port, {0x12, 0x34});
+  Access::setSentSession(*t, 500, "127.0.0.1", port, /*sid=*/7, /*isTcp=*/false);
 
-  REQUIRE_NOTHROW(Access::driveSendUdp(*t, 500, "192.0.2.1", 53));
+  REQUIRE_NOTHROW(Access::driveSendUdp(*t, 500, "127.0.0.1", port));
 
-  const SessionId newSid = Access::serverSessionSid(*t, "192.0.2.1", 53, /*isTcp=*/false);
+  const SessionId newSid = Access::serverSessionSid(*t, "127.0.0.1", port, /*isTcp=*/false);
   CHECK(newSid != 0);
   CHECK(newSid != 7);                                                          // reconnected
-  CHECK(Access::sentSessionMatches(*t, 500, "192.0.2.1", 53, newSid, false));  // rebound
-  CHECK(Access::activeTimerIdOf(*t, 500, "192.0.2.1", 53) != 0);               // one timeout armed
+  CHECK(Access::sentSessionMatches(*t, 500, "127.0.0.1", port, newSid, false));  // rebound
+  CHECK(Access::activeTimerIdOf(*t, 500, "127.0.0.1", port) != 0);               // one timeout armed
 
   t->stop();
 }
