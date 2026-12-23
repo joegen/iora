@@ -9,6 +9,7 @@
 #include "test_helpers.hpp"
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -93,6 +94,10 @@ TEST_CASE("External log handler", "[logger][external]")
     iora::core::Logger::shutdown();
 
     REQUIRE(capturedLogs.size() == 2);
+    // The worker and flush() can each deliver one message at the same time, so the order of the
+    // two handler calls is not defined (docs: logger_external_handlers, "Concurrency").
+    std::sort(capturedLogs.begin(), capturedLogs.end(),
+              [](const LogCapture &a, const LogCapture &b) { return a.level < b.level; });
     REQUIRE(capturedLogs[0].level == iora::core::Logger::Level::Debug);
     REQUIRE(capturedLogs[0].rawMessage == "Async debug message");
     REQUIRE(capturedLogs[1].level == iora::core::Logger::Level::Info);
