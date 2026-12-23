@@ -29,6 +29,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -156,11 +157,15 @@ private:
   std::atomic<bool> running_{false};
 
   // Server threads
-  std::string lastError_;
   std::thread udpServerThread_;
   std::thread tcpServerThread_;
 
-  // Socket handles
+  // One thread per accepted TCP client. stop() joins them all, so none can touch *this after it.
+  std::mutex clientsMutex_;
+  std::vector<std::thread> clientThreads_;
+  std::unordered_set<int> clientFds_;
+
+  // Socket handles. Written only before the server threads start and after they are joined.
   int udpSocket_{-1};
   int tcpSocket_{-1};
 
@@ -236,15 +241,14 @@ public:
     }
     catch (const std::exception &e)
     {
+      std::cerr << "MockDnsServer: start failed: " << e.what() << std::endl;
+      if (config_.enableLogging)
+      {
+        logQuery("Failed to start MockDnsServer: " + std::string(e.what()));
+      }
       // The UDP thread can already run when the TCP bind fails: stop and join it, or the
       // destructor of a joinable std::thread would call std::terminate.
       stop();
-      lastError_ = e.what();
-      std::cerr << "MockDnsServer: start failed: " << lastError_ << std::endl;
-      if (config_.enableLogging)
-      {
-        logQuery("Failed to start MockDnsServer: " + lastError_);
-      }
       return false;
     }
   }
@@ -254,25 +258,18 @@ public:
   {
     if (running_.exchange(false))
     {
-      // Close sockets to wake up server threads
+      // Wake the server threads. The sockets are closed only after the joins: a closed number can
+      // be reused by another thread while a server thread still reads it.
       if (udpSocket_ >= 0)
       {
         shutdown(udpSocket_, SHUT_RDWR); // Force wake up recvfrom
-        close(udpSocket_);
-        udpSocket_ = -1;
       }
 
       if (tcpSocket_ >= 0)
       {
         shutdown(tcpSocket_, SHUT_RDWR); // Force wake up accept
-        close(tcpSocket_);
-        tcpSocket_ = -1;
       }
 
-      // Allow threads brief time to respond to socket shutdown
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-      // Join threads properly - they should exit quickly now
       if (udpServerThread_.joinable())
       {
         udpServerThread_.join();
@@ -283,15 +280,26 @@ public:
         tcpServerThread_.join();
       }
 
+      joinClientThreads(); // the accept thread has ended, so no new client can start
+
+      if (udpSocket_ >= 0)
+      {
+        close(udpSocket_);
+        udpSocket_ = -1;
+      }
+
+      if (tcpSocket_ >= 0)
+      {
+        close(tcpSocket_);
+        tcpSocket_ = -1;
+      }
+
       if (config_.enableLogging)
       {
         logQuery("MockDnsServer stopped");
       }
     }
   }
-
-  /// \brief Why the last start() returned false (empty when it did not fail)
-  const std::string &lastError() const { return lastError_; }
 
   /// \brief Set wire-format response for a query name
   void setWireResponse(const std::string &name, const WireResponse &response)
@@ -478,58 +486,61 @@ private:
 
   void startUdpServer()
   {
-    udpSocket_ = socket(AF_INET, SOCK_DGRAM, 0);
-    if (udpSocket_ < 0)
+    // The member is set only on success, so stop() never closes a number twice.
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
     {
       throw std::runtime_error("Failed to create UDP socket");
     }
 
     // Allow address reuse
     int opt = 1;
-    setsockopt(udpSocket_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(config_.udpPort);
 
-    if (bind(udpSocket_, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
     {
-      close(udpSocket_);
+      close(fd);
       throw std::runtime_error("Failed to bind UDP socket to port " +
                                std::to_string(config_.udpPort));
     }
+    udpSocket_ = fd;
   }
 
   void startTcpServer()
   {
-    tcpSocket_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (tcpSocket_ < 0)
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
     {
       throw std::runtime_error("Failed to create TCP socket");
     }
 
     // Allow address reuse
     int opt = 1;
-    setsockopt(tcpSocket_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(config_.tcpPort);
 
-    if (bind(tcpSocket_, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
     {
-      close(tcpSocket_);
+      close(fd);
       throw std::runtime_error("Failed to bind TCP socket to port " +
                                std::to_string(config_.tcpPort));
     }
 
-    if (listen(tcpSocket_, 5) < 0)
+    if (listen(fd, 5) < 0)
     {
-      close(tcpSocket_);
+      close(fd);
       throw std::runtime_error("Failed to listen on TCP socket");
     }
+    tcpSocket_ = fd;
   }
 
   void udpServerLoop()
@@ -543,9 +554,9 @@ private:
       ssize_t received = recvfrom(udpSocket_, buffer.data(), buffer.size(), 0,
                                   (struct sockaddr *)&clientAddr, &clientLen);
 
-      if (received < 0)
+      if (received <= 0) // 0: woken by stop()
       {
-        if (running_) // Only log if not shutting down
+        if (received < 0 && running_) // Only log if not shutting down
         {
           if (config_.enableLogging)
           {
@@ -588,7 +599,40 @@ private:
       }
 
       // Handle TCP client in separate thread to support concurrent connections
-      std::thread([this, clientSocket]() { handleTcpClient(clientSocket); }).detach();
+      std::lock_guard<std::mutex> lock(clientsMutex_);
+      clientFds_.insert(clientSocket);
+      clientThreads_.emplace_back(
+        [this, clientSocket]()
+        {
+          handleTcpClient(clientSocket);
+          releaseClient(clientSocket);
+        });
+    }
+  }
+
+  void releaseClient(int clientSocket)
+  {
+    {
+      std::lock_guard<std::mutex> lock(clientsMutex_);
+      clientFds_.erase(clientSocket);
+    }
+    close(clientSocket);
+  }
+
+  void joinClientThreads()
+  {
+    std::vector<std::thread> threads;
+    {
+      std::lock_guard<std::mutex> lock(clientsMutex_);
+      for (int fd : clientFds_)
+      {
+        shutdown(fd, SHUT_RD); // wakes recv; a response in progress can still be sent
+      }
+      threads.swap(clientThreads_);
+    }
+    for (auto &thread : threads)
+    {
+      thread.join();
     }
   }
 
@@ -598,21 +642,18 @@ private:
     std::uint8_t lengthBytes[2];
     if (recv(clientSocket, lengthBytes, 2, MSG_WAITALL) != 2)
     {
-      close(clientSocket);
       return;
     }
 
     std::uint16_t messageLength = (lengthBytes[0] << 8) | lengthBytes[1];
     if (messageLength == 0)
     {
-      close(clientSocket);
       return;
     }
 
     std::vector<std::uint8_t> queryBuffer(messageLength);
     if (recv(clientSocket, queryBuffer.data(), messageLength, MSG_WAITALL) != messageLength)
     {
-      close(clientSocket);
       return;
     }
 
@@ -627,11 +668,10 @@ private:
       std::uint8_t lengthPrefix[2] = {static_cast<std::uint8_t>(responseLength >> 8),
                                       static_cast<std::uint8_t>(responseLength & 0xFF)};
 
-      send(clientSocket, lengthPrefix, 2, 0);
-      send(clientSocket, response.data(), response.size(), 0);
+      // MSG_NOSIGNAL: the client may be gone, and SIGPIPE would end the test process.
+      send(clientSocket, lengthPrefix, 2, MSG_NOSIGNAL);
+      send(clientSocket, response.data(), response.size(), MSG_NOSIGNAL);
     }
-
-    close(clientSocket);
   }
 
   // =============================================================================

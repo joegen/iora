@@ -163,7 +163,7 @@ bool isPeerCloseError(const std::exception &e)
   {
     return false;
   }
-  return dynamic_cast<const HttpRequestNotSentError *>(&e) != nullptr ||
+  return HttpClient::isRequestProvablyNotSent(e) ||
          std::string(e.what()).rfind("Connection closed before receiving complete HTTP response",
                                      0) == 0;
 }

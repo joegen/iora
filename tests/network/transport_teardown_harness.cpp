@@ -28,8 +28,8 @@
 #include "transport_test_seam.hpp" // S-3 custom-deleter seam (C1-CLOSED observation)
 
 #include <arpa/inet.h>
-#include <poll.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -37,7 +37,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -266,13 +269,14 @@ void s3f_receive_entry_fence_under_stress()
     CHECK(t->setReadMode(sid, ReadMode::Sync));
 
     std::atomic<bool> parked{false};
+    Transport *raw = t.get(); // the worker must not read t, which this thread resets
     std::thread w(
-      [&]
+      [&parked, raw, sid]
       {
         char b[16];
         std::size_t l = sizeof(b);
         parked = true;
-        auto r = t->receiveSync(sid, b, l, 2000ms);
+        auto r = raw->receiveSync(sid, b, l, 2000ms);
         // Must return cleanly (PeerClosed via stop()'s onClose, or ShuttingDown);
         // never crash / UAF.
         CHECK(r.isErr());
@@ -301,13 +305,14 @@ void s3b_destroy_during_park_stress()
     CHECK(t->setReadMode(sid, ReadMode::Sync));
 
     std::atomic<bool> parked{false};
+    Transport *raw = t.get(); // the worker must not read t, which this thread resets
     std::thread w(
-      [&]
+      [&parked, raw, sid]
       {
         char b[64];
         std::size_t l = sizeof(b);
         parked = true;
-        auto r = t->receiveSync(sid, b, l, 3000ms);
+        auto r = raw->receiveSync(sid, b, l, 3000ms);
         // PeerClosed (normal-stop drain-then-EOF) or ShuttingDown — never UAF.
         // The specific PeerClosed-after-clean-drain contract is asserted by s1's
         // second receiveSync (L-A); here we only require no UAF under stress.
@@ -323,12 +328,13 @@ void s3b_destroy_during_park_stress()
   }
 }
 
-/// A loopback listener whose accept queue is full: a further connect gets no answer. (The Catch2
-/// tests use testnet::SilentEndpoint; this program has no Catch2.)
+/// A loopback listener whose accept queue is full: a further connect gets no answer. A copy of
+/// testnet::SilentEndpoint (iora_test_net_utils.hpp) for this program without Catch2: keep both
+/// the same.
 struct SilentListener
 {
   std::uint16_t port{0};
-  std::vector<int> fds;
+  std::vector<int> fds; // the listener, then the fillers
 
   SilentListener()
   {
@@ -339,17 +345,31 @@ struct SilentListener
     fds.push_back(::socket(AF_INET, SOCK_STREAM, 0));
     CHECK(::bind(fds[0], reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
     CHECK(::getsockname(fds[0], reinterpret_cast<sockaddr *>(&addr), &len) == 0);
-    CHECK(::listen(fds[0], 0) == 0);
+    CHECK(::listen(fds[0], 1) == 0);
     port = ntohs(addr.sin_port);
-    bool full = false;
-    for (int i = 0; i < 8 && !full; ++i)
+
+    // On a listening socket TCP_INFO gives the accept queue: tcpi_unacked is its length and
+    // tcpi_sacked its limit. The kernel drops a SYN when the length is above the limit.
+    const auto deadline = std::chrono::steady_clock::now() + 1600ms;
+    tcp_info info{};
+    while (info.tcpi_unacked <= info.tcpi_sacked && std::chrono::steady_clock::now() < deadline)
     {
-      fds.push_back(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
-      (void)::connect(fds.back(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-      pollfd pfd{fds.back(), POLLOUT, 0};
-      full = ::poll(&pfd, 1, 200) == 0;
+      if (info.tcpi_unacked == fds.size() - 1) // the last filler is queued: add the next one
+      {
+        fds.push_back(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
+        (void)::connect(fds.back(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+      }
+      else
+      {
+        std::this_thread::sleep_for(1ms);
+      }
+      len = sizeof(info);
+      if (::getsockopt(fds[0], IPPROTO_TCP, TCP_INFO, &info, &len) != 0)
+      {
+        break;
+      }
     }
-    CHECK(full);
+    CHECK(info.tcpi_unacked > info.tcpi_sacked);
   }
   ~SilentListener()
   {
@@ -357,6 +377,29 @@ struct SilentListener
     {
       ::close(fd);
     }
+  }
+
+  /// Wait until a connect() to this port is parked in SYN_SENT (state 02 in /proc/net/tcp).
+  bool waitForPendingConnect(std::chrono::milliseconds bound) const
+  {
+    char remote[16];
+    std::snprintf(remote, sizeof(remote), "0100007F:%04X", static_cast<unsigned>(port));
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    do
+    {
+      std::ifstream table("/proc/net/tcp");
+      std::string line, slot, local, peer, state;
+      while (std::getline(table, line))
+      {
+        std::istringstream row(line);
+        if (row >> slot >> local >> peer >> state && peer == remote && state == "02")
+        {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
   }
 };
 
@@ -372,22 +415,23 @@ void s3c_connect_during_teardown_stress()
     CHECK(t->start().isOk());
 
     // Connect to a listener that never answers -> connectSync parks until timeout.
-    std::atomic<bool> launched{false};
+    Transport *raw = t.get(); // the worker must not read t, which this thread resets
     std::thread w(
-      [&]
+      [raw, &silent]
       {
-        launched = true;
         // The full accept queue drops the SYN -> connectSync stays PARKED for the full
         // timeout, reliably exercising the activeConnects gate. M-1.
-        auto r = t->connectSync("127.0.0.1", silent.port, TlsMode::None, 3000ms);
+        auto r = raw->connectSync("127.0.0.1", silent.port, TlsMode::None, 3000ms);
         CHECK(r.isErr()); // ShuttingDown / Timeout — never UAF/crash
       });
-    while (!launched)
+    const bool parked = silent.waitForPendingConnect(2900ms);
+    CHECK(parked);
+    if (!parked)
     {
-      std::this_thread::yield();
+      w.join(); // a late connectSync must not meet a destroyed Transport
+      continue;
     }
-    std::this_thread::sleep_for(20ms); // let connectSync register + park
-    t.reset();                         // destroy while connectSync is parked
+    t.reset(); // destroy while connectSync is parked
     w.join();
   }
 }
@@ -646,10 +690,8 @@ void s4b_destroy_from_ondata()
   t->onData([holder, &destroyed](SessionId, iora::core::BufferView,
                                  std::chrono::steady_clock::time_point)
             {
-              if (!destroyed.exchange(true))
-              {
-                holder->reset(); // ~Transport on the I/O thread
-              }
+              holder->reset(); // ~Transport on the I/O thread
+              destroyed = true; // last: the main thread frees the holder after this
             });
   CHECK(t->start().isOk());
   RawPeer peer;

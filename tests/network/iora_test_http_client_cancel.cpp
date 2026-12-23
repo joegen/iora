@@ -596,7 +596,7 @@ TEST_CASE("cancel while parked in connectSync is bounded and cancelled", "[cance
                           }
                         });
 
-  std::this_thread::sleep_for(50ms); // land the cancel while parked in connect
+  REQUIRE(silent.waitForPendingConnect(900ms)); // land the cancel while parked in connect
   client.cancelInFlight();
 
   // Bounded by connectTimeout (cancel does NOT wake a connect-parked request).
@@ -605,6 +605,7 @@ TEST_CASE("cancel while parked in connectSync is bounded and cancelled", "[cance
   auto elapsed =
     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
   REQUIRE(elapsed < 2500ms); // did not hang; unwound near connectTimeout
+  REQUIRE(elapsed >= 900ms); // the cancel did not wake the parked connect
 
   // The connect is still parked (black-holed) when _closing is set, so the
   // failure is retyped to a cancellation, not a retryable HttpRequestNotSentError.

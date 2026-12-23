@@ -26,6 +26,7 @@
 
 #include <iora/network/http_client.hpp>
 
+#include "MockDnsServer.hpp"
 #include "network/http_client_test_server.hpp"
 
 #include <atomic>
@@ -231,12 +232,23 @@ TEST_CASE("parseUrl parses a bracketed IPv6 literal", "[http][parseurl][CLI-NEW2
 TEST_CASE("parseUrl treats an out-of-range dotted quad as a reg-name, not an IP literal",
           "[http][parseurl][H1]")
 {
+  // The mock DNS server answers the name, so the lookup never reaches the host's resolver. A
+  // reg-name host is looked up in DNS; an IP literal would not be.
+  const std::uint16_t dnsPort = testnet::getFreePortUdpTcp();
+  MockDnsServer::Config dnsConfig;
+  dnsConfig.udpPort = dnsPort;
+  dnsConfig.tcpPort = dnsPort;
+  MockDnsServer dns(dnsConfig);
+  REQUIRE(dns.start());
+  dns.addRecord({"999.999.999.999", "A", "127.0.0.1", 60});
+  dns.addRecord({"999.999.999.999", "AAAA", "::1", 60});
+  testnet::RefusingEndpoint refusing;
+
   HttpClient client(cfg());
-  // A closed local port: the name lookup fails here and never reaches a real DNS server.
-  client.setDnsServers({"127.0.0.1:" + std::to_string(testnet::getFreePortUDP())});
+  client.setDnsServers({"127.0.0.1:" + std::to_string(dnsPort)});
   try
   {
-    client.get("http://999.999.999.999/");
+    client.get("http://999.999.999.999:" + std::to_string(refusing.port()) + "/");
   }
   catch (const iora::network::HttpInvalidUrlError &)
   {
@@ -244,8 +256,10 @@ TEST_CASE("parseUrl treats an out-of-range dotted quad as a reg-name, not an IP 
   }
   catch (const std::exception &)
   {
-    // Connect/resolve failure expected (not a real host) — the URL parsed.
+    // Connect failure expected (a refusing port) — the URL parsed.
   }
+  const auto stats = dns.getStats();
+  CHECK(stats.udpQueries + stats.tcpQueries >= 1);
 }
 
 // FIX-2: the bracket contents must be a REAL IPv6address (RFC 3986 §3.2.2), not

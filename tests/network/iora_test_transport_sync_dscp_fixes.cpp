@@ -162,18 +162,16 @@ TEST_CASE("C2: maxPendingSyncOps rejects excess sync ops (connectSync)", "[trans
   REQUIRE(t->start().isOk());
 
   testnet::SilentEndpoint silent;
-  std::atomic<bool> parked{false};
   std::atomic<bool> firstDone{false};
   std::thread first(
     [&]
     {
-      parked = true;
       auto r = t->connectSync("127.0.0.1", silent.port(), TlsMode::None, 4000ms);
       (void)r;
       firstDone = true;
     });
-  REQUIRE(waitFor([&] { return parked.load(); }));
-  std::this_thread::sleep_for(150ms);
+  // The SYN is sent only after connectSync took the cap slot.
+  REQUIRE(silent.waitForPendingConnect(3000ms));
 
   auto second = t->connectSync("127.0.0.1", silent.port(), TlsMode::None, 4000ms);
   REQUIRE(second.isErr());

@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <chrono>
 #include <mutex>
-#include <thread>
 #include <string>
 #include <vector>
 
@@ -132,11 +131,15 @@ TEST_CASE("External log handler", "[logger][external]")
     }
 
     // No flush() and no shutdown() before the checks: each would deliver next to the worker.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    iora::test::waitFor(
+      [&]
+      {
+        std::lock_guard<std::mutex> lock(capturedLogsMutex);
+        return capturedLogs.size() >= kMessages;
+      },
+      std::chrono::seconds(10));
     std::vector<LogCapture> delivered;
-    while (delivered.size() < kMessages && std::chrono::steady_clock::now() < deadline)
     {
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
       std::lock_guard<std::mutex> lock(capturedLogsMutex);
       delivered = capturedLogs;
     }

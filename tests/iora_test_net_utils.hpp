@@ -8,11 +8,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <poll.h>
-#include <stdexcept>
+#include <netinet/tcp.h>
+#include <sstream>
 #include <string>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -407,38 +408,48 @@ private:
 
 /// \brief A TCP endpoint on 127.0.0.1 that never answers: a listener whose accept queue is full, so
 /// the kernel drops the SYN of a further connect() and it stays in progress until its own timeout.
-/// Needs no route to an outside address. Throws when the queue cannot be filled, so a test never
-/// runs against an endpoint that answers. Declare it at a scope that outlives the connect.
+/// Needs no route to an outside address. Fails the test when the queue does not fill, so a test
+/// never runs against an endpoint that answers. Declare it at a scope that outlives the connect.
+/// transport_teardown_harness.cpp has a copy without Catch2 (SilentListener): keep both the same.
 class SilentEndpoint
 {
 public:
   // NOTE: _port MUST be declared before _listener (see RefusingEndpoint).
   SilentEndpoint() : _listener(bindLoopbackV4Ephemeral(SOCK_STREAM, _port))
   {
-    if (::listen(_listener.get(), 0) != 0)
-    {
-      throw std::system_error(errno, std::generic_category(), "SilentEndpoint: listen");
-    }
+    REQUIRE(::listen(_listener.get(), 1) == 0);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(_port);
-    for (int i = 0; i < 8; ++i)
+
+    // On a listening socket TCP_INFO gives the accept queue: tcpi_unacked is its length and
+    // tcpi_sacked its limit. The kernel drops a SYN when the length is above the limit.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
+    tcp_info info{};
+    while (info.tcpi_unacked <= info.tcpi_sacked)
     {
-      ScopedFd filler(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
-      if (filler.get() < 0)
+      if (info.tcpi_unacked == _fillers.size()) // the last filler is queued: add the next one
       {
-        throw std::system_error(errno, std::generic_category(), "SilentEndpoint: socket");
+        ScopedFd filler(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
+        if (filler.get() < 0)
+        {
+          FAIL("SilentEndpoint: socket: " << std::strerror(errno));
+        }
+        (void)::connect(filler.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+        _fillers.push_back(std::move(filler));
       }
-      (void)::connect(filler.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-      pollfd pfd{filler.get(), POLLOUT, 0};
-      if (::poll(&pfd, 1, 200) == 0)
+      else if (std::chrono::steady_clock::now() > deadline)
       {
-        return; // this connect got no answer: the queue is full
+        FAIL("SilentEndpoint: the accept queue did not fill");
       }
-      _fillers.push_back(std::move(filler));
+      else
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      socklen_t len = sizeof(info);
+      REQUIRE(::getsockopt(_listener.get(), IPPROTO_TCP, TCP_INFO, &info, &len) == 0);
     }
-    throw std::runtime_error("SilentEndpoint: the accept queue did not fill");
   }
 
   SilentEndpoint(const SilentEndpoint &) = delete;
@@ -448,6 +459,30 @@ public:
   std::string url(const std::string &scheme, const std::string &path) const
   {
     return scheme + "://127.0.0.1:" + std::to_string(_port) + path;
+  }
+
+  /// \brief Wait until a connect() to this endpoint is parked: a socket in SYN_SENT (state 02 in
+  /// /proc/net/tcp) to its port. Use a bound shorter than the connect timeout.
+  bool waitForPendingConnect(std::chrono::milliseconds bound) const
+  {
+    char remote[16];
+    std::snprintf(remote, sizeof(remote), "0100007F:%04X", static_cast<unsigned>(_port));
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    do
+    {
+      std::ifstream table("/proc/net/tcp");
+      std::string line, slot, local, peer, state;
+      while (std::getline(table, line))
+      {
+        std::istringstream row(line);
+        if (row >> slot >> local >> peer >> state && peer == remote && state == "02")
+        {
+          return true;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
   }
 
 private:

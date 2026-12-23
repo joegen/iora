@@ -166,7 +166,6 @@ struct UdpFixture
       {
         onDataHook(sid);
       }
-      dataCount++;
       auto *data = bv.data();
       auto n = bv.size();
       // Echo on server; detect on client. This runs on the engine I/O thread —
@@ -196,6 +195,8 @@ struct UdpFixture
         receivedData.push_back(payload);
         dataBySid.emplace_back(sid, std::move(payload));
       }
+      // Last, so a main-thread waitForCount(dataCount) sees everything written above.
+      dataCount++;
     };
     cbs.onClose = [&](SessionId, const TransportErrorInfo &info)
     {
