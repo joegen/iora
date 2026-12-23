@@ -79,9 +79,10 @@ enum class TransportError
   // ESTABLISHED session's data plane, not session admission. SIP consumers map this
   // to 503 Service Unavailable + a bounded Retry-After (a local, sheddable
   // condition); a request that has more servers to try can still go to the next one.
-  // EMISSION SCOPE: the outgoing paths of both engines (UDP connect() and
-  // connectViaListener, TCP/TLS connect()). The TCP/TLS accept path reports its
-  // rejection as TransportError::Accept: there is no SessionId for it.
+  // EMISSION SCOPE. maxSessions: the outgoing paths of both engines (UDP connect()
+  // and connectViaListener, TCP/TLS connect()). An fd, memory or local address limit:
+  // TCP/TLS connect() only; UDP reports Connect with the errno. The TCP/TLS accept
+  // path reports its rejection as TransportError::Accept: there is no SessionId for it.
   // Appended before Unknown to preserve existing enum ordinals (some operator-facing
   // logs stringify static_cast<int>(code)). NOTE: both append-before-Unknown (as
   // ResourceLimit above) and append-after-Unknown (as NotConnected below) preserve

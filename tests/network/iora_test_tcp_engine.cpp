@@ -1188,7 +1188,7 @@ TEST_CASE("maxSessions of 0 means unlimited on TCP", "[tcp][limits]")
 // sessions share one count, so the engine under test never connects to itself.
 // ============================================================================
 
-TEST_CASE("SC-T1 TCP connect at maxSessions is refused before a socket is created",
+TEST_CASE("SC-T1 TCP connect at maxSessions is refused and no connection reaches the target",
           "[tcp][limits][connect-cap]")
 {
   tcptest::SinkServer b;
@@ -1244,8 +1244,7 @@ TEST_CASE("SC-T3 TLS connect at maxSessions is refused while the only session is
 
   const auto refused = c.tx->connect("127.0.0.1", b.port, TlsMode::Client);
   REQUIRE(refused.isOk());
-  REQUIRE(tcptest::waitFor([&] { return c.closesFor(refused.value()) == 1; }, 2000ms));
-  tcptest::requireRefusedAtCap(c, refused.value());
+  tcptest::requireRefusedAtCap(c, refused.value(), 2000ms);
   CHECK(c.closesFor(open.value()) == 0);
 
   c.tx->close(open.value());

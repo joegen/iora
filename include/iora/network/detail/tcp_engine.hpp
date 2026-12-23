@@ -2308,10 +2308,9 @@ private:
         err(TransportError::Accept, "accept4: " + lastErr());
         break;
       }
-      // Bound concurrent accepted sessions. Each one owns a receive buffer that a
-      // peer controls the size of, so an unbounded session count makes every
-      // per-session memory cap meaningless in aggregate — the real ceiling would
-      // be the process fd limit. Mirrors the UDP engine's cap; 0 means unlimited.
+      // Bound concurrent sessions. Each one owns a receive buffer that a peer controls
+      // the size of, so an unbounded session count makes every per-session memory cap
+      // meaningless in aggregate — the real ceiling would be the process fd limit.
       if (sessionCapReached())
       {
         ::close(cfd);

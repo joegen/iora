@@ -407,11 +407,13 @@ struct RawListener
   }
 };
 
-/// Wait until \p c has refused the connect \p sid at maxSessions = 1: one onClose
-/// with ResourceLimit, and only the session that holds the slot is counted.
-inline void requireRefusedAtCap(Client &c, SessionId sid)
+/// Wait at most \p timeout until \p c has refused the connect \p sid at
+/// maxSessions = 1: one onClose with ResourceLimit, and only the session that holds
+/// the slot is counted.
+inline void requireRefusedAtCap(Client &c, SessionId sid,
+                                std::chrono::milliseconds timeout = 3000ms)
 {
-  REQUIRE(waitFor([&] { return c.closesFor(sid) == 1; }));
+  REQUIRE(waitFor([&] { return c.closesFor(sid) == 1; }, timeout));
   const TransportErrorInfo info = c.closeInfo(sid);
   CHECK(info.code == TransportError::ResourceLimit);
   CHECK(info.message == "session cap reached");
@@ -421,7 +423,9 @@ inline void requireRefusedAtCap(Client &c, SessionId sid)
 /// Wait until no session of \p c is counted, then open one marker connection to
 /// \p b and require that it is the only connection \p b ever accepted. The accept
 /// queue is FIFO: an unwanted connection is accepted before the marker, whose text
-/// arrives only after its own accept. Use the same \p host as the refused connect.
+/// arrives only after its own accept. \p b sees an unwanted connection only if its
+/// handshake ended before its socket was closed; on loopback that normally happens
+/// inside connect(). Use the same \p host as the refused connect.
 inline void requireOnlyMarkerReaches(Client &c, SinkServer &b,
                                      const std::string &host = "127.0.0.1")
 {

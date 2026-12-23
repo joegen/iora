@@ -28,7 +28,7 @@ This guide is an *aspect deep-dive*. It covers exactly one facet of `iora::netwo
 | 1.2 | 2026-09-11 | **Migration to `docs/network/`.** Relocated into the consolidated `docs/network/` wiki as an aspect deep-dive under the `transport.md` hub; restructured to the guide template; corrected the API surface (TLS-options `connectSync` overload, `isOnIoThread()`, test-only `withEngine`). |
 | 1.3 | 2026-09-11 | **Re-synced to the landed sync-op completion / read-gating change (`c7e7d3d`).** `sendSync` now BLOCKS until the engine signals send completion (new `SyncSendOp` / `pendingSends` / `nextSendOpId` / `activeSends`) -- the teardown gate is now **four** counters. Added the **concurrent parked-sync-op cap** (`config.maxPendingSyncOps`, `pendingSyncOps`, `syncCapReached()`, `PendingSyncGuard`) and its `TransportError::TooManyPendingSyncOps`, checked by `connectSync` / `receiveSync` / `sendSync`. Added the **timeout sentinels** (`kUseConfigSyncTimeout` = -1 ms, `kFallbackSyncTimeout` = 30000 ms) and `resolveSyncTimeout()`; primary sync ops now default to the sentinel (config-driven), the `*Cancellable` variants keep the literal fallback and clamp a negative caller value. **UDP `connectSync` now PARKS until `onConnect`** exactly like TCP -- the former UDP short-circuit was removed (F-1). Documented the **spurious-`onClose` suppression** (`syncOwnedSuppress`). `receiveSyncCancellable` is now a `do`/`while` (guarantees one poll at `timeout==0`). Documented the engine's **CF-H1 `sessionSendable` send validation** and its interaction with `sendSync` and connect-then-send ordering. `ReadMode::Disabled` now removes the fd from `EPOLLIN` on TCP (C5) -- the old "still incurs `recv()`" limitation is downgraded to the UDP-only fallback. Line-number citations replaced by symbol references. |
 | 1.4 | 2026-09-24 | **TCP connect-then-send + setup-close codes** (tracker 2026-09-24-1). The TCP engine's `sessionSendable` also admits a sid in its connecting registry, so a sid returned by `connect()` is immediately sendable (bytes buffered FIFO until established; TLS until Open); UDP unchanged. `connectSync` now also returns the engine's watchdog closes -- `Connect` + `ETIMEDOUT` (connect timeout, was `Timeout`) and `TLSHandshake` + `ETIMEDOUT` -- when they fire before the `connectSync` deadline. Lock edge `syncMutex -> {_sessionRwMutex; then _cmdMutex}` (sequential engine leaves) documented. Review round 1: `connectSyncCancellable` treats every connect-phase timeout (`isConnectPhaseTimeout`: `Timeout`, or `Connect`/`TLSHandshake` + `ETIMEDOUT`) as a slice timeout and keeps polling until its own deadline; the configuration table documents the `connectTimeout`/`handshakeTimeout` split and their sum; the TSan limitation is corrected. |
-| 1.5 | 2026-12-23 | `connectSync` can return `ResourceLimit`: a local fd or memory limit, or `maxSessions` reached, now also on TCP/TLS (tracker 2026-09-16-2). |
+| 1.5 | 2026-12-23 | `connectSync` can return `ResourceLimit`: `maxSessions` reached (UDP, and now also TCP/TLS), or, on TCP/TLS only, a local fd, memory or address limit (tracker 2026-09-16-2). The printed enum lists `ResourceLimit` and `NotConnected`. Corrected: a send to an unknown or closed session reports `NotConnected`, not `Socket`. |
 
 ---
 
@@ -272,11 +272,11 @@ std::chrono::milliseconds resolveSyncTimeout(std::chrono::milliseconds t) const
 
 ### 4.8 CF-H1 send validation (`sessionSendable`)
 
-Both engines validate the target session synchronously in `send()` / `sendAsync()` via `sessionSendable(sid)` -- "present in `_sessions` **and** not `closed`", the same validity notion `doSend` uses, taken under the session read lock. The TCP engine additionally admits a sid in its **connecting registry** (`connect()` returned it and its setup is still pending), in the same shared-lock acquisition: its bytes are buffered FIFO behind the connect until TCP-established (TLS: until handshake Open), a setup failure surfaces only via `onClose`, and a stream write-queue overflow closes the session (`WriteBackpressure`). Completion means accepted, not delivered. If it fails, `sendAsync` fires the completion callback with `TransportError::Socket` ("session not connected") rather than enqueuing a Send command that `doSend` would silently drop while reporting false success (which would defeat SIP RFC 3263 failover).
+Both engines validate the target session synchronously in `send()` / `sendAsync()` via `sessionSendable(sid)` -- "present in `_sessions` **and** not `closed`", the same validity notion `doSend` uses, taken under the session read lock. The TCP engine additionally admits a sid in its **connecting registry** (`connect()` returned it and its setup is still pending), in the same shared-lock acquisition: its bytes are buffered FIFO behind the connect until TCP-established (TLS: until handshake Open), a setup failure surfaces only via `onClose`, and a stream write-queue overflow closes the session (`WriteBackpressure`). Completion means accepted, not delivered. If it fails, `sendAsync` fires the completion callback with `TransportError::NotConnected` ("session not connected") rather than enqueuing a Send command that `doSend` would silently drop while reporting false success (which would defeat SIP RFC 3263 failover).
 
 Interaction with the sync facade:
 
-- **`sendSync`** issues its send through `sendAsync`, so a send to an unknown/closed session resolves the `SyncSendOp` with the `Socket` error immediately -- the caller sees a truthful failure, not a false `ok`.
+- **`sendSync`** issues its send through `sendAsync`, so a send to an unknown/closed session resolves the `SyncSendOp` with the `NotConnected` error immediately -- the caller sees a truthful failure, not a false `ok`.
 - **Connect-then-send ordering.** On the TCP engine a send issued right after an async `connect()` passes `sessionSendable` and is delivered after establishment (a failed setup reports through `onClose`, and the send's bytes are dropped with it). On UDP a caller must still `await onConnect` before sending. For `connectSync`, parking until `onConnect` (4.3, including the UDP F-1 fix) guarantees the returned sid is registered in `_sessions`, so a subsequent `sendSync` passes `sessionSendable` on either engine. The check's residual close-racing-right-after window is the accepted narrow TOCTOU documented in the engine: it shrinks the false-OK window from "always" to a rare race and cannot be closed without holding `_sessionRwMutex` across enqueue+dispatch.
 
 ### 4.9 The teardown handshake (`performTeardown` / `teardownWaitOut`)
@@ -342,7 +342,9 @@ if (!t->start().isOk())
 auto conn = t->connectSync("example.com", 80, TlsMode::None);
 if (conn.isErr())
 {
-  return; // Timeout, Connect, TLSHandshake, ShuttingDown, or TooManyPendingSyncOps
+  // Timeout, ShuttingDown, TooManyPendingSyncOps, or a setup failure:
+  // Resolve, Connect, TLSHandshake, ResourceLimit
+  return;
 }
 SessionId sid = conn.value(); // registered in the engine (parked until onConnect)
 
@@ -352,7 +354,7 @@ t->setReadMode(sid, ReadMode::Sync);
 auto sent = t->sendSync(sid, BufferView{request.data(), request.size()});
 if (sent.isErr())
 {
-  return; // Socket (session not connected, CF-H1), Timeout, ShuttingDown, TooManyPendingSyncOps
+  return; // NotConnected (session not connected, CF-H1), Timeout, ShuttingDown, TooManyPendingSyncOps
 }
 
 std::string response;
@@ -435,7 +437,7 @@ auto rc = t->receiveSyncCancellable(sid, buf, len, tok /*, timeout*/);
 - **Do NOT call `receiveSync` / `connectSync` / `sendSync` / `setReadMode` (or `stop()` / `addListener()`) from the I/O thread** (i.e. inside an `onData` / `onClose` / `onConnect` callback). They throw `std::logic_error` -- they would deadlock waiting on the thread that must feed them.
 - **Do NOT issue two concurrent `receiveSync` calls on the same `sid`.** The second is rejected with `TransportError::Cancelled` (single-waiter contract, INV-6). Serialize per session. (Concurrent `sendSync` calls on one session are allowed.)
 - **Do NOT call `setReadMode(sid, Async)` concurrently with a `receiveSync` on the same `sid`.** A `receiveSync` overlapping an in-progress flush is rejected with `Cancelled`.
-- **Do NOT send on a UDP session before its connect completes.** Await `onConnect` (or a successful `connectSync` return) before `sendSync`/`send`; a send to a not-yet-registered or closed UDP session fails `sessionSendable` (CF-H1) with `Socket` "session not connected". (A TCP sid returned by `connect()` is sendable immediately; a send to an unknown or closed TCP sid fails the same way.)
+- **Do NOT send on a UDP session before its connect completes.** Await `onConnect` (or a successful `connectSync` return) before `sendSync`/`send`; a send to a not-yet-registered or closed UDP session fails `sessionSendable` (CF-H1) with `NotConnected` "session not connected". (A TCP sid returned by `connect()` is sendable immediately; a send to an unknown or closed TCP sid fails the same way.)
 - **Avoid destroying a `Transport` from inside one of its own I/O-thread callbacks.** The library now handles the *sole-owner* case safely via the deferred-self-destruct (4.10), and the concurrent case is structurally excluded by the shared-ownership model -- but relying on self-destruction is fragile; prefer keeping the `Transport`'s `shared_ptr` alive past all callbacks.
 - **Do NOT treat `BufferOverflow` as recoverable.** It is terminal for the session's Sync read mode (dropped bytes corrupt the stream); close the session.
 
@@ -535,7 +537,8 @@ enum class ReadMode { Async, Sync, Disabled };
 enum class TransportError {
   None, Socket, Resolve, Bind, Listen, Accept, Connect, TLSHandshake, TLSIO,
   PeerClosed, WriteBackpressure, Config, GCClosed, Cancelled, Timeout,
-  BufferOverflow, ShuttingDown, TooManyPendingSyncOps, Unknown
+  BufferOverflow, ShuttingDown, TooManyPendingSyncOps, ResourceLimit, Unknown,
+  NotConnected
 };
 
 // transport_types.hpp -- sync-timeout sentinels
@@ -589,7 +592,7 @@ private:
 } // namespace iora::network
 ```
 
-`ConnectResult`, `SendResult`, `ReceiveResult` are `Result<T, TransportErrorInfo>` aliases. `receiveSync` returns `ok(n)` with `len` set to the bytes copied (never `ok(0)`), or an error carrying one of `Timeout`, `PeerClosed`, `BufferOverflow`, `ShuttingDown`, `Cancelled`, `TooManyPendingSyncOps`. `sendSync` returns `ok(n)` once the engine accepts the bytes, or `Socket` (CF-H1 unknown/closed session), `Timeout`, `ShuttingDown`, or `TooManyPendingSyncOps`. `connectSync` returns `ok(sid)`, `Timeout` (its own deadline), `ShuttingDown`, `TooManyPendingSyncOps`, or the engine's setup-failure close (`Connect`, `TLSHandshake`, `Resolve`, `ResourceLimit`; the TCP engine's watchdogs report `Connect`/`TLSHandshake` with `sysErrno` `ETIMEDOUT`).
+`ConnectResult`, `SendResult`, `ReceiveResult` are `Result<T, TransportErrorInfo>` aliases. `receiveSync` returns `ok(n)` with `len` set to the bytes copied (never `ok(0)`), or an error carrying one of `Timeout`, `PeerClosed`, `BufferOverflow`, `ShuttingDown`, `Cancelled`, `TooManyPendingSyncOps`. `sendSync` returns `ok(n)` once the engine accepts the bytes, or `NotConnected` (CF-H1 unknown/closed session), `Timeout`, `ShuttingDown`, or `TooManyPendingSyncOps`. `connectSync` returns `ok(sid)`, `Timeout` (its own deadline), `ShuttingDown`, `TooManyPendingSyncOps`, or the engine's setup-failure close (`Connect`, `TLSHandshake`, `Resolve`, `ResourceLimit`; the TCP engine's watchdogs report `Connect`/`TLSHandshake` with `sysErrno` `ETIMEDOUT`).
 
 The `*Cancellable` wrappers poll the corresponding sync op in sub-intervals (100 ms) against a `CancellationToken`; they compose over the primitives documented here and share their buffer-lifecycle and teardown semantics. `receiveSyncCancellable` and `connectSyncCancellable` guarantee **at least one** poll (`receiveSyncCancellable` is a `do`/`while`), so an explicit `timeout == 0` still makes one non-blocking attempt. `connectSyncCancellable` returns early only on success or a failure that is not a connect-phase timeout (`isConnectPhaseTimeout`); an engine watchdog close (`Connect`/`TLSHandshake` + `ETIMEDOUT`) inside a slice is treated like a slice `Timeout`, and the final result after the deadline is `Timeout` `"connectSync timed out"`.
 
