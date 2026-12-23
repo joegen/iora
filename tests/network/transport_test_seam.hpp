@@ -21,7 +21,9 @@
 #include "iora/network/transport.hpp"
 #include "iora/network/transport_impl.hpp"
 
+#include <cstddef>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 namespace iora
@@ -56,6 +58,15 @@ struct TransportEngineInjector
     config.protocol = Protocol::TCP;
     return std::shared_ptr<Transport>(new Transport(Transport::PrivateTag{}, std::move(config)),
                                       std::move(deleter));
+  }
+
+  /// Test-only: the number of parked receiveSync callers that the teardown handshake waits
+  /// for (Impl::activeReceives), read under syncMutex. Above zero means the caller is
+  /// parked in its wait, so a teardown that starts after this read waits it out.
+  static std::size_t parkedReceiveCount(Transport &t)
+  {
+    std::lock_guard<std::mutex> lock(t._impl->syncMutex);
+    return t._impl->activeReceives;
   }
 };
 

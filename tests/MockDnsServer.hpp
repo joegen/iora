@@ -161,6 +161,8 @@ private:
   std::thread tcpServerThread_;
 
   // One thread per accepted TCP client. stop() joins them all, so none can touch *this after it.
+  // clientsMutex_ is a leaf lock: no other lock is taken while it is held, and it is never taken
+  // while another lock is held.
   std::mutex clientsMutex_;
   std::vector<std::thread> clientThreads_;
   std::unordered_set<int> clientFds_;

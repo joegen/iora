@@ -199,6 +199,22 @@ void s5_overflow()
   CHECK(r.error().code == TransportError::BufferOverflow);
 }
 
+/// Wait until a receiveSync is parked: the teardown handshake counts it (read under
+/// syncMutex). A flag set before the call, followed by a sleep, is not proof.
+bool waitForParkedReceive(Transport &t, std::chrono::milliseconds bound)
+{
+  const auto deadline = std::chrono::steady_clock::now() + bound;
+  while (test::TransportEngineInjector::parkedReceiveCount(t) == 0)
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(1ms);
+  }
+  return true;
+}
+
 // S7: second concurrent waiter on the same session is rejected loudly.
 void s7_two_waiters()
 {
@@ -207,20 +223,14 @@ void s7_two_waiters()
   SessionId sid = connectToPeer(*t, peer);
   CHECK(t->setReadMode(sid, ReadMode::Sync));
 
-  std::atomic<bool> firstParked{false};
   std::thread w1(
     [&]
     {
       char b[16];
       std::size_t l = sizeof(b);
-      firstParked = true;
       t->receiveSync(sid, b, l, 500ms); // parks then times out
     });
-  while (!firstParked)
-  {
-    std::this_thread::yield();
-  }
-  std::this_thread::sleep_for(50ms); // ensure w1 is parked
+  CHECK(waitForParkedReceive(*t, 400ms)); // w1 is parked
 
   char b2[16];
   std::size_t l2 = sizeof(b2);
@@ -254,10 +264,10 @@ void s9_timeout()
   CHECK(elapsed < 1500ms);
 }
 
-// S3f: receiveSync entry-fence — after teardown begins, a fresh receiveSync
-// rejects. We approximate "teardown begun" by destroying on another thread and
-// confirming a late receiveSync never UAFs (the strong assertion is S3b under
-// ASan). Here we check a receiveSync issued during shutdown returns an error.
+// S3f: destroy while a receiveSync is parked (50 runs, 2 s receive timeout). The teardown
+// handshake waits the parked waiter out, and the waiter returns an error. A fresh
+// receiveSync that arrives after teardown has begun cannot be tested through the public
+// API (see S3e): the call would run on a freed object.
 void s3f_receive_entry_fence_under_stress()
 {
   for (int i = 0; i < 50; ++i)
@@ -268,25 +278,25 @@ void s3f_receive_entry_fence_under_stress()
     SessionId sid = connectToPeer(*t, peer);
     CHECK(t->setReadMode(sid, ReadMode::Sync));
 
-    std::atomic<bool> parked{false};
     Transport *raw = t.get(); // the worker must not read t, which this thread resets
     std::thread w(
-      [&parked, raw, sid]
+      [raw, sid]
       {
         char b[16];
         std::size_t l = sizeof(b);
-        parked = true;
         auto r = raw->receiveSync(sid, b, l, 2000ms);
         // Must return cleanly (PeerClosed via stop()'s onClose, or ShuttingDown);
         // never crash / UAF.
         CHECK(r.isErr());
       });
-    while (!parked)
+    const bool parked = waitForParkedReceive(*t, 1900ms);
+    CHECK(parked);
+    if (!parked)
     {
-      std::this_thread::yield();
+      w.join(); // a late receiveSync must not meet a destroyed Transport
+      continue;
     }
-    std::this_thread::sleep_for(2ms); // widen the parked window
-    t.reset();                        // ~Transport: teardown handshake waits w out
+    t.reset(); // destroy while the receiveSync is parked
     w.join();
   }
 }
@@ -304,26 +314,26 @@ void s3b_destroy_during_park_stress()
     SessionId sid = connectToPeer(*t, peer);
     CHECK(t->setReadMode(sid, ReadMode::Sync));
 
-    std::atomic<bool> parked{false};
     Transport *raw = t.get(); // the worker must not read t, which this thread resets
     std::thread w(
-      [&parked, raw, sid]
+      [raw, sid]
       {
         char b[64];
         std::size_t l = sizeof(b);
-        parked = true;
         auto r = raw->receiveSync(sid, b, l, 3000ms);
         // PeerClosed (normal-stop drain-then-EOF) or ShuttingDown — never UAF.
         // The specific PeerClosed-after-clean-drain contract is asserted by s1's
         // second receiveSync (L-A); here we only require no UAF under stress.
         CHECK(r.isErr());
       });
-    while (!parked)
+    const bool parked = waitForParkedReceive(*t, 2900ms);
+    CHECK(parked);
+    if (!parked)
     {
-      std::this_thread::yield();
+      w.join(); // a late receiveSync must not meet a destroyed Transport
+      continue;
     }
-    std::this_thread::sleep_for(1ms);
-    t.reset(); // destroy while w is parked
+    t.reset(); // destroy while the receiveSync is parked
     w.join();
   }
 }
@@ -450,25 +460,19 @@ void s2_gc_during_park()
   SessionId sidA = connectToPeer(*t, peerA);
   CHECK(t->setReadMode(sidA, ReadMode::Sync));
 
-  std::atomic<bool> parked{false};
   std::string got;
   std::thread w(
     [&]
     {
       char b[64];
       std::size_t l = sizeof(b);
-      parked = true;
       auto r = t->receiveSync(sidA, b, l, 2000ms);
       if (r.isOk())
       {
         got.assign(b, l);
       }
     });
-  while (!parked)
-  {
-    std::this_thread::yield();
-  }
-  std::this_thread::sleep_for(20ms); // ensure parked
+  CHECK(waitForParkedReceive(*t, 1900ms)); // A's waiter is parked
 
   // Churn other sessions to force GC tombstone reclamation while A is parked.
   std::vector<std::unique_ptr<RawPeer>> peers;

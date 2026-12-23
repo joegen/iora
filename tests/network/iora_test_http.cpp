@@ -167,6 +167,22 @@ bool isPeerCloseError(const std::exception &e)
          std::string(e.what()).rfind("Connection closed before receiving complete HTTP response",
                                      0) == 0;
 }
+
+/// Stops and joins an accept thread on scope exit: a failed check must not destroy a joinable
+/// std::thread (std::terminate).
+struct StopAndJoin
+{
+  std::atomic<bool> &shouldAccept;
+  std::thread &thread;
+  ~StopAndJoin()
+  {
+    if (thread.joinable())
+    {
+      shouldAccept = false;
+      thread.join();
+    }
+  }
+};
 } // namespace
 
 TEST_CASE("HTTP Client BSD Socket Timeout Tests", "[http][timeout][bsd]")
@@ -296,6 +312,7 @@ TEST_CASE("HTTP Client BSD Socket Timeout Tests", "[http][timeout][bsd]")
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
       });
+    StopAndJoin stopAndJoin{shouldAccept, acceptThread};
 
     // Give the accept thread time to start
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -555,6 +572,7 @@ TEST_CASE("HTTPS Client BSD Socket Timeout Tests with TLS", "[https][timeout][bs
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
       });
+    StopAndJoin stopAndJoin{shouldAccept, acceptThread};
 
     // Give the accept thread time to start
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

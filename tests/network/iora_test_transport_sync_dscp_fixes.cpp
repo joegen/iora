@@ -170,6 +170,21 @@ TEST_CASE("C2: maxPendingSyncOps rejects excess sync ops (connectSync)", "[trans
       (void)r;
       firstDone = true;
     });
+  // A failed REQUIRE below must not destroy the joinable thread (std::terminate).
+  struct StopAndJoin
+  {
+    Transport &transport;
+    std::thread &thread;
+    ~StopAndJoin()
+    {
+      if (thread.joinable())
+      {
+        transport.stop(); // wakes the parked connectSync via the teardown fence
+        thread.join();
+      }
+    }
+  } stopAndJoin{*t, first};
+
   // The SYN is sent only after connectSync took the cap slot.
   REQUIRE(silent.waitForPendingConnect(3000ms));
 
