@@ -1,0 +1,80 @@
+// Copyright (c) 2025 Joegen Baclor
+// SPDX-License-Identifier: MPL-2.0
+//
+// Shared by the TimerService and TimingWheel tests.
+
+#pragma once
+
+#include <catch2/catch.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+namespace iora::test
+{
+
+/// \brief Checks that timers fire in the order of their deadlines.
+/// The deadline of a timer is known only as a range: a stall of the test thread
+/// between two schedule calls moves it. The order is wrong when a timer fired
+/// before another one although its earliest possible deadline is after the
+/// latest possible deadline of the other. Without a stall the ranges are a few
+/// microseconds wide.
+class FiringOrder
+{
+public:
+  using Clock = std::chrono::steady_clock;
+
+  /// \brief Calls scheduleFn(delay, callback) for one timer.
+  template <typename ScheduleFn>
+  void schedule(std::chrono::milliseconds delay, ScheduleFn &&scheduleFn)
+  {
+    const auto index = _deadlines.size();
+    const auto before = Clock::now();
+    scheduleFn(delay,
+               std::function<void()>(
+                 [this, index]()
+                 {
+                   std::lock_guard<std::mutex> lock(_mutex);
+                   _fired.push_back(index);
+                 }));
+    _deadlines.push_back({before + delay, Clock::now() + delay});
+  }
+
+  bool allFired() const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _fired.size() >= _deadlines.size();
+  }
+
+  /// \param slack how far the order may differ from the deadlines by design.
+  void check(std::chrono::milliseconds slack) const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    REQUIRE(_fired.size() == _deadlines.size());
+    for (std::size_t i = 0; i < _fired.size(); ++i)
+    {
+      for (std::size_t j = i + 1; j < _fired.size(); ++j)
+      {
+        INFO("timer " << _fired[i] << " fired before timer " << _fired[j]);
+        REQUIRE(_fired[i] != _fired[j]);
+        CHECK(_deadlines[_fired[i]].earliest <= _deadlines[_fired[j]].latest + slack);
+      }
+    }
+  }
+
+private:
+  struct DeadlineRange
+  {
+    Clock::time_point earliest;
+    Clock::time_point latest;
+  };
+
+  std::vector<DeadlineRange> _deadlines;
+  mutable std::mutex _mutex;
+  std::vector<std::size_t> _fired;
+};
+
+} // namespace iora::test

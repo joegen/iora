@@ -1,10 +1,94 @@
 #define CATCH_CONFIG_MAIN
 #include "iora/core/timer.hpp"
 #include "test_helpers.hpp"
+#include "timer_test_support.hpp"
 #include <catch2/catch.hpp>
 
 using namespace iora::core;
 using namespace std::chrono_literals;
+using iora::test::waitFor;
+
+namespace
+{
+using SteadyClock = std::chrono::steady_clock;
+
+/// Times at which a timer fired, written on the timer thread.
+class FireTimes
+{
+public:
+  void record()
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _times.push_back(SteadyClock::now());
+  }
+
+  std::size_t count() const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _times.size();
+  }
+
+  std::vector<SteadyClock::time_point> all() const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _times;
+  }
+
+private:
+  mutable std::mutex _mutex;
+  std::vector<SteadyClock::time_point> _times;
+};
+
+/// Waits until the timer thread has run a new timer that is due after `delay`.
+/// The service fires timers in the order of their deadlines on one thread, so
+/// every live timer with an earlier deadline has fired by then.
+void runWitness(TimerService &service, std::chrono::milliseconds delay)
+{
+  auto ran = std::make_shared<std::atomic<bool>>(false);
+  REQUIRE(service.scheduleAfter(delay, [ran]() { ran->store(true); }) != 0);
+  REQUIRE(waitFor([&]() { return ran->load(); }));
+}
+
+/// The n-th fire of a periodic timer (n from 1) is never before start + n * interval.
+void checkNotEarly(const FireTimes &fires, SteadyClock::time_point start,
+                   std::chrono::milliseconds interval)
+{
+  auto due = start;
+  for (const auto &at : fires.all())
+  {
+    due += interval;
+    CHECK(at >= due);
+  }
+}
+
+/// Median time from `from()` to the return of drain(), over 11 services. One
+/// stall of the host changes one or two of the values, not the median.
+template <typename Prepare>
+std::chrono::microseconds medianDrainLatency(Prepare prepare)
+{
+  std::vector<std::chrono::microseconds> latencies;
+  for (int i = 0; i < 11; ++i)
+  {
+    auto config = TimerConfigBuilder().enableStatistics(true).build();
+    FireTimes fires;
+    TimerService service(config);
+    prepare(service, fires);
+
+    const auto start = SteadyClock::now();
+    const auto result = service.drain(5000);
+    const auto end = SteadyClock::now();
+
+    REQUIRE(result.success);
+    REQUIRE(service.getInFlightCount() == 0);
+    const auto times = fires.all();
+    REQUIRE_FALSE(times.empty());
+    latencies.push_back(std::chrono::duration_cast<std::chrono::microseconds>(
+      end - std::max(start, times.back())));
+  }
+  std::sort(latencies.begin(), latencies.end());
+  return latencies[latencies.size() / 2];
+}
+} // namespace
 
 // Custom test logger for testing
 class TestTimerLogger : public TimerLogger
@@ -25,29 +109,11 @@ public:
     _entries.push_back({level, message, error, errno_val});
   }
 
-  void clear()
+  size_t countOf(const std::string &msg) const
   {
     std::lock_guard<std::mutex> lock(_mtx);
-    _entries.clear();
-  }
-
-  size_t count() const
-  {
-    std::lock_guard<std::mutex> lock(_mtx);
-    return _entries.size();
-  }
-
-  bool hasMessage(const std::string &msg) const
-  {
-    std::lock_guard<std::mutex> lock(_mtx);
-    for (const auto &entry : _entries)
-    {
-      if (entry.message.find(msg) != std::string::npos)
-      {
-        return true;
-      }
-    }
-    return false;
+    return std::count_if(_entries.begin(), _entries.end(), [&](const LogEntry &entry)
+                         { return entry.message.find(msg) != std::string::npos; });
   }
 
 private:
@@ -66,64 +132,37 @@ TEST_CASE("TimerService basic functionality", "[enhanced_timer][basic]")
     // Service should start successfully
     REQUIRE_NOTHROW(service.scheduleAfter(1ms, []() {}));
 
-    // Wait briefly for any scheduled timers
-    std::this_thread::sleep_for(10ms);
-
     const auto &stats = service.getStats();
+    REQUIRE(waitFor([&]() { return stats.timersExecuted.load() == 1; }));
     REQUIRE(stats.timersScheduled.load() == 1);
   }
 
   SECTION("Basic timer execution")
   {
+    FireTimes fires;
     TimerService service;
-    std::atomic<bool> executed{false};
 
-    service.scheduleAfter(50ms, [&executed]() { executed = true; });
+    const auto start = SteadyClock::now();
+    service.scheduleAfter(50ms, [&fires]() { fires.record(); });
 
-    // Timer should not have executed yet
-    REQUIRE(executed.load() == false);
-
-    // Wait for execution
-    std::this_thread::sleep_for(100ms);
-
-    // Timer should have executed
-    REQUIRE(executed.load() == true);
+    REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
+    checkNotEarly(fires, start, 50ms);
   }
 
   SECTION("Multiple timers execution order")
   {
+    iora::test::FiringOrder order;
     TimerService service;
-    std::vector<int> execution_order;
-    std::mutex order_mutex;
+    const auto schedule = [&](std::chrono::milliseconds delay, std::function<void()> callback)
+    { REQUIRE(service.scheduleAfter(delay, std::move(callback)) != 0); };
 
     // Schedule timers in reverse order of execution
-    service.scheduleAfter(100ms,
-                          [&]()
-                          {
-                            std::lock_guard<std::mutex> lock(order_mutex);
-                            execution_order.push_back(3);
-                          });
+    order.schedule(100ms, schedule);
+    order.schedule(50ms, schedule);
+    order.schedule(25ms, schedule);
 
-    service.scheduleAfter(50ms,
-                          [&]()
-                          {
-                            std::lock_guard<std::mutex> lock(order_mutex);
-                            execution_order.push_back(2);
-                          });
-
-    service.scheduleAfter(25ms,
-                          [&]()
-                          {
-                            std::lock_guard<std::mutex> lock(order_mutex);
-                            execution_order.push_back(1);
-                          });
-
-    std::this_thread::sleep_for(250ms);
-
-    REQUIRE(execution_order.size() == 3);
-    REQUIRE(execution_order[0] == 1);
-    REQUIRE(execution_order[1] == 2);
-    REQUIRE(execution_order[2] == 3);
+    REQUIRE(waitFor([&]() { return order.allFired(); }));
+    order.check(0ms);
   }
 }
 
@@ -140,10 +179,8 @@ TEST_CASE("TimerService statistics", "[enhanced_timer][stats]")
     service.scheduleAfter(20ms, []() {});
     service.scheduleAfter(30ms, []() {});
 
-    // Wait for execution
-    std::this_thread::sleep_for(50ms);
-
     const auto &stats = service.getStats();
+    REQUIRE(waitFor([&]() { return stats.timersExecuted.load() >= 3; }));
     REQUIRE(stats.timersScheduled.load() == 3);
     REQUIRE(stats.timersExecuted.load() == 3);
     REQUIRE(stats.timersCanceled.load() == 0);
@@ -156,16 +193,20 @@ TEST_CASE("TimerService statistics", "[enhanced_timer][stats]")
     TimerService service(config);
 
     // Schedule and cancel a timer
-    auto id = service.scheduleAfter(100ms, []() {});
+    std::atomic<bool> fired{false};
+    auto id = service.scheduleAfter(500ms, [&fired]() { fired = true; });
     bool canceled = service.cancel(id);
 
     REQUIRE(canceled == true);
 
-    std::this_thread::sleep_for(150ms);
-
     const auto &stats = service.getStats();
     REQUIRE(stats.timersScheduled.load() == 1);
-    REQUIRE(stats.timersExecuted.load() == 0);
+    REQUIRE(stats.timersCanceled.load() == 1);
+
+    runWitness(service, 510ms);
+    REQUIRE_FALSE(fired.load());
+    REQUIRE(waitFor([&]() { return stats.timersExecuted.load() >= 1; }));
+    REQUIRE(stats.timersExecuted.load() == 1); // the witness only
     REQUIRE(stats.timersCanceled.load() == 1);
   }
 }
@@ -182,31 +223,30 @@ TEST_CASE("TimerService error handling", "[enhanced_timer][errors]")
     // Schedule timer that throws
     service.scheduleAfter(10ms, []() { throw std::runtime_error("Test exception"); });
 
-    std::this_thread::sleep_for(50ms);
-
-    const auto &stats = service.getStats();
-    REQUIRE(stats.exceptionsSwallowed.load() == 1);
-    REQUIRE(logger->hasMessage("Timer handler threw exception"));
+    REQUIRE(waitFor([&]() { return logger->countOf("Timer handler threw exception") >= 1; }));
+    REQUIRE(logger->countOf("Timer handler threw exception") == 1);
+    REQUIRE(service.getStats().exceptionsSwallowed.load() == 1);
   }
 
   SECTION("Custom error handler")
   {
-    TimerService service;
     std::string last_error;
     TimerError last_error_code = TimerError::None;
+    std::atomic<bool> handled{false};
+    TimerService service;
 
     service.setErrorHandler(
       [&](TimerError error, const std::string &message, int errno_val)
       {
         last_error = message;
         last_error_code = error;
+        handled = true;
       });
 
     // Schedule timer that throws
     service.scheduleAfter(10ms, []() { throw std::logic_error("Logic error test"); });
 
-    std::this_thread::sleep_for(50ms);
-
+    REQUIRE(waitFor([&]() { return handled.load(); }));
     REQUIRE(last_error_code == TimerError::HandlerException);
     REQUIRE(last_error.find("Timer handler threw exception") != std::string::npos);
   }
@@ -218,24 +258,24 @@ TEST_CASE("TimerService periodic timers", "[enhanced_timer][periodic]")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
 
+    FireTimes ticks;
     TimerService service(config);
-    std::atomic<int> tick_count{0};
 
-    auto id = service.schedulePeriodic(20ms, [&tick_count]() { tick_count++; });
+    const auto start = SteadyClock::now();
+    auto id = service.schedulePeriodic(20ms, [&ticks]() { ticks.record(); });
 
-    // Let it run for a while
-    std::this_thread::sleep_for(100ms);
+    REQUIRE(waitFor([&]() { return ticks.count() >= 1; }));
 
-    // Cancel the periodic timer
-    service.cancel(id);
+    // Cancel the periodic timer. The first witness lets a tick that is already
+    // in work end.
+    REQUIRE(service.cancel(id));
+    runWitness(service, 0ms);
+    const auto final_count = ticks.count();
+    checkNotEarly(ticks, start, 20ms);
 
-    int final_count = tick_count.load();
-    REQUIRE(final_count >= 1); // Should have ticked at least once
-    REQUIRE(final_count <= 8); // But not too many times
-
-    // Wait a bit more and ensure it doesn't tick again
-    std::this_thread::sleep_for(50ms);
-    REQUIRE(tick_count.load() == final_count);
+    // It does not tick again
+    runWitness(service, 50ms);
+    REQUIRE(ticks.count() == final_count);
   }
 }
 
@@ -244,8 +284,8 @@ TEST_CASE("TimerService periodic timer unified ID", "[enhanced_timer][periodic]"
   SECTION("cancel(id) cancels periodic timer and updates stats")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
     std::atomic<int> fired{0};
+    TimerService service(config);
 
     auto id = service.schedulePeriodic(500ms, [&fired]() { fired++; });
     REQUIRE(id != 0);
@@ -258,8 +298,8 @@ TEST_CASE("TimerService periodic timer unified ID", "[enhanced_timer][periodic]"
     REQUIRE(service.getStats().periodicTimersActive.load() == 0);
     REQUIRE(service.getStats().timersCanceled.load() == 1);
 
-    // Wait past the scheduled interval
-    std::this_thread::sleep_for(700ms);
+    // Past the scheduled interval
+    runWitness(service, 510ms);
     REQUIRE(fired.load() == 0);
 
     // Double cancel should return false and not corrupt stats
@@ -287,17 +327,15 @@ TEST_CASE("TimerService periodic timer unified ID", "[enhanced_timer][periodic]"
   SECTION("getInFlightCount after periodic fire reflects rescheduling")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
     std::atomic<bool> fired{false};
+    TimerService service(config);
 
-    // Use a large interval so there's no race with a second fire
     auto id = service.schedulePeriodic(200ms, [&fired]() { fired = true; });
     REQUIRE(id != 0);
     REQUIRE(service.getInFlightCount() == 1);
 
     // Wait for the first fire
-    std::this_thread::sleep_for(300ms);
-    REQUIRE(fired.load());
+    REQUIRE(waitFor([&]() { return fired.load(); }));
 
     // After firing, the periodic timer is rescheduled — still in-flight
     REQUIRE(service.getInFlightCount() == 1);
@@ -315,62 +353,67 @@ TEST_CASE("TimerService periodic rescheduling", "[enhanced_timer][periodic]")
   SECTION("Periodic timer fires multiple times")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
+    FireTimes fires;
+    std::atomic<std::size_t> firesAtReference{0};
+    std::atomic<bool> referenceRan{false};
     TimerService service(config);
-    std::atomic<int> fireCount{0};
 
-    auto id = service.schedulePeriodic(20ms, [&fireCount]() { fireCount++; });
+    const auto start = SteadyClock::now();
+    auto id = service.schedulePeriodic(20ms, [&fires]() { fires.record(); });
 
-    std::this_thread::sleep_for(100ms);
-    service.cancel(id);
+    // Timers fire in the order of their deadlines, also after a stall of the
+    // host. So the fires at 20, 40, 60, 80 and 100 ms come before a one-shot
+    // timer that was scheduled later for 100 ms.
+    service.scheduleAfter(100ms,
+                          [&]()
+                          {
+                            firesAtReference = fires.count();
+                            referenceRan = true;
+                          });
+    REQUIRE(waitFor([&]() { return referenceRan.load(); }));
+    REQUIRE(service.cancel(id));
+    runWitness(service, 0ms);
 
-    int count = fireCount.load();
-    REQUIRE(count >= 3);
-    REQUIRE(count <= 8);
+    CHECK(firesAtReference.load() >= 5);
+    checkNotEarly(fires, start, 20ms);
 
-    // Verify stats: timersScheduled = 1 (initial) + count (reschedules for each fire)
-    // timersExpired = count (each fire increments expired)
+    // Each fire schedules the next one; the reference and the witness are two
+    // timers more.
+    const auto count = fires.count();
     const auto &stats = service.getStats();
-    REQUIRE(stats.timersScheduled.load() == static_cast<std::uint64_t>(count + 1));
-    REQUIRE(stats.timersExpired.load() == static_cast<std::uint64_t>(count));
+    REQUIRE(stats.timersScheduled.load() == count + 1 + 2);
+    REQUIRE(stats.timersExpired.load() == count + 2);
   }
 
   SECTION("Cancel periodic timer after first fire")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
     std::atomic<int> fireCount{0};
+    TimerService service(config);
 
     auto id = service.schedulePeriodic(100ms, [&fireCount]() { fireCount++; });
 
-    // Poll for first fire with timeout
-    for (int i = 0; i < 500 && fireCount.load() == 0; ++i)
-    {
-      std::this_thread::sleep_for(1ms);
-    }
-    REQUIRE(fireCount.load() >= 1);
+    REQUIRE(waitFor([&]() { return fireCount.load() >= 1; }));
 
-    // Cancel immediately — then verify no further fires
-    service.cancel(id);
+    // Cancel, let a fire that is already in work end, then verify no further fires
+    REQUIRE(service.cancel(id));
+    runWitness(service, 0ms);
     int countAtCancel = fireCount.load();
 
-    std::this_thread::sleep_for(200ms);
+    runWitness(service, 200ms);
     REQUIRE(fireCount.load() == countAtCancel);
   }
 
   SECTION("Drain stops periodic timer rescheduling")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
     std::atomic<int> fireCount{0};
+    TimerService service(config);
 
     service.schedulePeriodic(20ms, [&fireCount]() { fireCount++; });
 
     // Wait for at least one fire
-    for (int i = 0; i < 500 && fireCount.load() == 0; ++i)
-    {
-      std::this_thread::sleep_for(1ms);
-    }
-    REQUIRE(fireCount.load() >= 1);
+    REQUIRE(waitFor([&]() { return fireCount.load() >= 1; }));
 
     // Drain the service
     auto result = service.drain(5000);
@@ -378,7 +421,7 @@ TEST_CASE("TimerService periodic rescheduling", "[enhanced_timer][periodic]")
 
     int countAtDrain = fireCount.load();
 
-    // Wait and verify no further fires after drain
+    // Quiet time: a drained service takes no witness timer
     std::this_thread::sleep_for(100ms);
     REQUIRE(fireCount.load() == countAtDrain);
 
@@ -414,8 +457,8 @@ TEST_CASE("TimerService perfect forwarding", "[enhanced_timer][forwarding]")
       std::string _message;
     };
 
-    TimerService service;
     std::atomic<bool> ran{false};
+    TimerService service;
 
     MoveOnlyHandler handler("test message");
     service.scheduleAfter(10ms,
@@ -425,26 +468,25 @@ TEST_CASE("TimerService perfect forwarding", "[enhanced_timer][forwarding]")
         ran.store(true, std::memory_order_release);
       });
 
-    std::this_thread::sleep_for(50ms);
-    REQUIRE(ran.load(std::memory_order_acquire) == true);
+    REQUIRE(waitFor([&]() { return ran.load(std::memory_order_acquire); }));
   }
 
   SECTION("Lambda with move capture")
   {
-    TimerService service;
     std::atomic<bool> executed{false};
+    std::atomic<bool> capturedIntact{false};
+    TimerService service;
 
     std::string captured = "captured string";
     service.scheduleAfter(10ms,
-                          [captured = std::move(captured), &executed]()
+                          [captured = std::move(captured), &executed, &capturedIntact]()
                           {
+                            capturedIntact = captured == "captured string";
                             executed = true;
-                            // Use captured string to ensure it was moved properly
-                            REQUIRE(captured == "captured string");
                           });
 
-    std::this_thread::sleep_for(50ms);
-    REQUIRE(executed.load() == true);
+    REQUIRE(waitFor([&]() { return executed.load(); }));
+    REQUIRE(capturedIntact.load());
   }
 }
 
@@ -454,8 +496,8 @@ TEST_CASE("TimerServicePool functionality", "[enhanced_timer][pool]")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
 
-    TimerServicePool pool(3, config);
     std::atomic<int> total_executed{0};
+    TimerServicePool pool(3, config);
 
     // Schedule timers across the pool
     for (int i = 0; i < 9; ++i)
@@ -464,13 +506,16 @@ TEST_CASE("TimerServicePool functionality", "[enhanced_timer][pool]")
       service.scheduleAfter(10ms, [&total_executed]() { total_executed++; });
     }
 
-    std::this_thread::sleep_for(50ms);
-
-    REQUIRE(total_executed.load() == 9);
-
     // Check aggregated statistics
     TimerStats aggregated;
-    pool.getAggregatedStats(aggregated);
+    REQUIRE(waitFor(
+      [&]()
+      {
+        aggregated.reset();
+        pool.getAggregatedStats(aggregated);
+        return aggregated.timersExecuted.load() >= 9;
+      }));
+    REQUIRE(total_executed.load() == 9);
     REQUIRE(aggregated.timersScheduled.load() == 9);
     REQUIRE(aggregated.timersExecuted.load() == 9);
   }
@@ -480,31 +525,25 @@ TEST_CASE("SteadyTimer compatibility", "[enhanced_timer][steady]")
 {
   SECTION("Basic steady timer functionality")
   {
+    FireTimes fires;
     TimerService service;
     SteadyTimer timer(service);
 
-    std::atomic<bool> executed{false};
-
+    const auto start = SteadyClock::now();
     timer.expiresAfter(25ms);
-    timer.asyncWait([&executed]() { executed = true; });
+    timer.asyncWait([&fires]() { fires.record(); });
 
-    // Should not have executed yet
-    std::this_thread::sleep_for(10ms);
-    REQUIRE(executed.load() == false);
-
-    // Should execute after the delay
-    std::this_thread::sleep_for(30ms);
-    REQUIRE(executed.load() == true);
+    REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
+    checkNotEarly(fires, start, 25ms);
   }
 
   SECTION("Timer cancellation")
   {
+    std::atomic<bool> executed{false};
     TimerService service;
     SteadyTimer timer(service);
 
-    std::atomic<bool> executed{false};
-
-    timer.expiresAfter(50ms);
+    timer.expiresAfter(500ms);
     timer.asyncWait([&executed]() { executed = true; });
 
     // Cancel before execution
@@ -512,8 +551,8 @@ TEST_CASE("SteadyTimer compatibility", "[enhanced_timer][steady]")
     bool canceled = timer.cancel();
     REQUIRE(canceled == true);
 
-    // Wait past the original expiry time
-    std::this_thread::sleep_for(60ms);
+    // Past the original expiry time
+    runWitness(service, 500ms);
     REQUIRE(executed.load() == false);
   }
 }
@@ -548,7 +587,7 @@ TEST_CASE("Timer configuration options", "[enhanced_timer][config]")
       {
         TimerService service(config, logger);
         service.scheduleAfter(1ms, []() {});
-        std::this_thread::sleep_for(10ms);
+        REQUIRE(waitFor([&]() { return service.getStats().timersExecuted.load() >= 1; }));
       }());
   }
 }
@@ -558,8 +597,8 @@ TEST_CASE("TimerService thread safety: F4a scheduleAt TOCTOU", "[enhanced_timer]
   SECTION("No timer inserted after drain begins")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
     std::atomic<bool> drainStarted{false};
+    TimerService service(config);
 
     // Schedule some timers so drain has work to do
     for (int i = 0; i < 10; ++i)
@@ -628,8 +667,8 @@ TEST_CASE("TimerService thread safety: F2 poke outside lock", "[enhanced_timer][
   SECTION("Concurrent scheduling does not deadlock")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
     std::atomic<int> scheduled{0};
+    TimerService service(config);
     const int numThreads = 4;
     const int timersPerThread = 50;
 
@@ -658,8 +697,9 @@ TEST_CASE("TimerService thread safety: F2 poke outside lock", "[enhanced_timer][
     REQUIRE(scheduled.load() == numThreads * timersPerThread);
 
     // Wait for all to fire
-    std::this_thread::sleep_for(100ms);
-    REQUIRE(service.getStats().timersExecuted.load() == static_cast<std::uint64_t>(numThreads * timersPerThread));
+    const auto expected = static_cast<std::uint64_t>(numThreads * timersPerThread);
+    REQUIRE(waitFor([&]() { return service.getStats().timersExecuted.load() >= expected; }));
+    REQUIRE(service.getStats().timersExecuted.load() == expected);
   }
 }
 
@@ -668,8 +708,8 @@ TEST_CASE("TimerService thread safety: F1+F6 concurrent setErrorHandler/setLogge
   SECTION("Concurrent setErrorHandler with timer callbacks")
   {
     auto config = TimerConfigBuilder().enableStatistics(true).throwOnSystemError(false).build();
-    TimerService service(config);
     std::atomic<bool> done{false};
+    TimerService service(config);
 
     // Schedule timers that throw — triggers handleError from safeRun
     for (int i = 0; i < 20; ++i)
@@ -690,12 +730,14 @@ TEST_CASE("TimerService thread safety: F1+F6 concurrent setErrorHandler/setLogge
         }
       });
 
-    std::this_thread::sleep_for(200ms);
+    const bool allCaught =
+      waitFor([&]() { return service.getStats().exceptionsSwallowed.load() >= 20; });
     done.store(true, std::memory_order_release);
     swapper.join();
 
-    // No crash = success. Verify some exceptions were caught.
-    REQUIRE(service.getStats().exceptionsSwallowed.load() > 0);
+    // No crash, and every exception was caught.
+    REQUIRE(allCaught);
+    REQUIRE(service.getStats().exceptionsSwallowed.load() == 20);
   }
 
   SECTION("Concurrent setLogger with timer callbacks")
@@ -703,8 +745,8 @@ TEST_CASE("TimerService thread safety: F1+F6 concurrent setErrorHandler/setLogge
     auto config = TimerConfigBuilder().enableStatistics(true).throwOnSystemError(false).build();
     auto logger1 = std::make_shared<TestTimerLogger>();
     auto logger2 = std::make_shared<TestTimerLogger>();
-    TimerService service(config, logger1);
     std::atomic<bool> done{false};
+    TimerService service(config, logger1);
 
     // Schedule timers that throw — triggers logger from handleError
     for (int i = 0; i < 20; ++i)
@@ -724,12 +766,18 @@ TEST_CASE("TimerService thread safety: F1+F6 concurrent setErrorHandler/setLogge
         }
       });
 
-    std::this_thread::sleep_for(200ms);
+    const auto logged = [&]()
+    {
+      return logger1->countOf("Timer handler threw exception") +
+             logger2->countOf("Timer handler threw exception");
+    };
+    const bool allLogged = waitFor([&]() { return logged() >= 20; });
     done.store(true, std::memory_order_release);
     swapper.join();
 
-    // No crash = success. Some messages should have been logged.
-    REQUIRE((logger1->count() + logger2->count()) > 0);
+    // No crash, and every message went to exactly one of the two loggers.
+    REQUIRE(allLogged);
+    REQUIRE(logged() == 20);
   }
 }
 
@@ -780,39 +828,21 @@ TEST_CASE("TimerService thread safety: F5 drain promptness", "[enhanced_timer][t
 {
   SECTION("drain completes promptly after last callback")
   {
-    auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
-
-    // Schedule a single timer that fires quickly
-    service.scheduleAfter(10ms, []() {});
-
-    // Measure drain time — should complete well within timeout
-    auto start = std::chrono::steady_clock::now();
-    auto result = service.drain(5000);
-    auto elapsed = std::chrono::steady_clock::now() - start;
-
-    REQUIRE(result.success);
-    // drain should complete within ~50ms (timer fires at 10ms + overhead),
-    // not polling at 10ms intervals
-    REQUIRE(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() < 200);
+    // From the last callback to the return of drain()
+    const auto latency = medianDrainLatency(
+      [](TimerService &service, FireTimes &fires)
+      { service.scheduleAfter(10ms, [&fires]() { fires.record(); }); });
+    CHECK(latency < 10ms);
   }
 
   SECTION("drain with periodic timer completes promptly")
   {
-    auto config = TimerConfigBuilder().enableStatistics(true).build();
-    TimerService service(config);
-
-    service.schedulePeriodic(20ms, []() {});
-
-    // Let it fire once
-    std::this_thread::sleep_for(30ms);
-
-    auto start = std::chrono::steady_clock::now();
-    auto result = service.drain(5000);
-    auto elapsed = std::chrono::steady_clock::now() - start;
-
-    REQUIRE(result.success);
-    REQUIRE(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() < 200);
-    REQUIRE(service.getInFlightCount() == 0);
+    const auto latency = medianDrainLatency(
+      [](TimerService &service, FireTimes &fires)
+      {
+        service.schedulePeriodic(20ms, [&fires]() { fires.record(); });
+        REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
+      });
+    CHECK(latency < 10ms);
   }
 }
