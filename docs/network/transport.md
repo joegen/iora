@@ -39,7 +39,7 @@
 | 1.19 | 2026-10-23 | **UDP dual-stack origination to a bare-IPv4 destination** (tracker 2026-10-03-2). `connectViaListener` on a listener bound to `::` or a v4-mapped address (`::ffff:a.b.c.d`, `::ffff:0.0.0.0`) now accepts a bare-IPv4 destination (literal or A-only name): `viaFromAddrs` maps it to `::ffff:a.b.c.d` and sends, stores and keys that form, so it meets the inbound key for the same peer. Selection is by **listener address class**: same-family candidates first (unchanged order), a mapped A only as a fallback; a destination the listener cannot reach fails early with `Config` — native-v6 specific bind × IPv4 (bare or mapped), v4-mapped bind × native IPv6 (also a native-IPv6 preferred-source seed on a v4-mapped bind). Reject texts updated. `onConnect`/`getRemoteAddress` still present the mapped form (`iora/2026-10-04-3`). Updated §3.14 limitation (1) and §10. |
 | 1.20 | 2026-10-23 | **v4-mapped presentation is uniform across engines** (tracker 2026-10-04-3). `getRemoteAddress`, the `onAccept`/`onConnect` address (UDP and TCP/TLS) and the `TcpEngine` `getLocalAddress`/`getListenerAddress` now present a v4-mapped address as bare IPv4 via `unmappedAddressFromSockaddr`, like the UDP local getters since 1.16. The engines' private `addressFromSockaddr` forwarders are removed. Internal keys and send paths keep the v4-mapped form. Removed the DP7 asymmetry note (§3.14 limitation (4), §API). |
 | 1.21 | 2026-12-20 | **Server-side client-certificate name check** (tracker 2026-12-20-1). New `TlsConfig` fields `verifyPeerNames` and `verifyPeerNameFlags` (server role only). When `serverTls.verifyPeerNames` is set, an accepted TLS connection succeeds only if the client certificate matches one of the names; otherwise the handshake fails and the close message ends with `(client certificate: <reason>)`. Invalid lists fail `start()` with a `Config` error. §7.4 documents the rule. |
-| 1.22 | 2026-12-23 | **`maxSessions` also refuses outgoing TCP/TLS connects** (tracker 2026-09-16-2). Until now the TCP engine applied the limit only to accepted connections, although outgoing ones counted too. At the limit `connect()` now ends with one `onClose(ResourceLimit, "session cap reached")`, as on UDP, and one `onError`; no socket is created. Accepted and outgoing sessions share one count. Nothing changes with the default `0`. A program that sets `maxSessions` on a TCP/TLS transport and also connects out must size it for both. The code table in §3.5 now lists `ResourceLimit` and `NotConnected`. |
+| 1.22 | 2026-12-23 | **`maxSessions` also refuses outgoing TCP/TLS connects** (tracker 2026-09-16-2). Until now the TCP engine applied the limit only to accepted connections, although outgoing ones counted too. At the limit `connect()` now ends with one `onClose(ResourceLimit, "session cap reached")`, as on UDP, and one `onError`; no socket is created. Accepted and outgoing sessions share one count. Nothing changes with the default `0`. A program that sets `maxSessions` on a TCP/TLS transport and also connects out must size it for both. The code table in §3.5 now lists `ResourceLimit` and `NotConnected`. Corrected: §4.2 and the send-validation row of §9 said that only TCP accepts a send before `onConnect`. |
 
 ---
 
@@ -613,9 +613,9 @@ using namespace iora::network;
 
 void runClient(std::shared_ptr<Transport> transport)
 {
-  // send() is issued from onConnect here. On TCP/TLS a send() right after
-  // connect() is also valid: the bytes are buffered until the session is
-  // established (TLS: handshake Open). UDP requires awaiting onConnect.
+  // send() is issued from onConnect here. A send() right after connect() is also
+  // valid on TCP, TLS and UDP: the data waits until the session is set up (TLS:
+  // handshake Open).
   transport->onConnect([transport](SessionId sid, const TransportAddress &)
   {
     const std::string msg = "hello";
@@ -854,7 +854,7 @@ All fields are members of `TransportConfig` (`transport_types.hpp`). `std::chron
 | `tcpKeepalive.idle` | `int` | `60` | Seconds before the first probe. |
 | `tcpKeepalive.interval` | `int` | `10` | Seconds between probes. |
 | `tcpKeepalive.count` | `int` | `3` | Unanswered probes before close. |
-| `maxSessions` | `std::size_t` | `0` | Max concurrent sessions; `0` = unlimited. **Enforced by both engines**; accepted and outgoing sessions share one count. At the cap the TCP engine closes an accepted fd (`onError(Accept)`), and an outgoing `connect()` ends with `onClose(ResourceLimit)`. It is the only bound on aggregate per-session receive memory, so `0` on a stream transport means the ceiling is the process fd limit. |
+| `maxSessions` | `std::size_t` | `0` | Max concurrent sessions; `0` = unlimited. **Enforced by both engines**; accepted and outgoing sessions share one count. At the cap the TCP engine closes an accepted fd (`onError(Accept)`), and an outgoing `connect()` ends with `onClose(ResourceLimit)`. On UDP a datagram from a new peer is dropped silently: no callback, no error, no log. It is the only bound on aggregate per-session receive memory, so `0` on a stream transport means the ceiling is the process fd limit. |
 
 ### 7.3 Sync operations
 
@@ -1113,7 +1113,7 @@ static constexpr unsigned kSipHostFlags   = 0x2u | 0x20u;   // RFC 5922: NO_WILD
 | Individual callback setters | `onAccept(cb)`, `onConnect(cb)`, ... | Clearer API than one `Callbacks` struct; engines still use one struct internally. |
 | `connectSync` wraps async connect (TCP + UDP) | Blocking connect + CV wait; global `onConnect` suppressed; UDP parks like TCP | The result goes to the blocking caller and the returned `sid` is guaranteed usable (no race with the send-time `sessionSendable` check). |
 | Blocking `sendSync` | Register a completion op, park on a CV signalled by the engine's `SendCompleteCallback`, gated by `activeSends` | Honors `timeout`; forward-correct for an engine that defers completion. Current engines complete synchronously at enqueue. |
-| Send validation (CF-H1) | Engines reject a send to an unknown or closed session (`sessionSendable`); the TCP engine also admits a sid still connecting and buffers its bytes | A dropped-but-`true` send masked a dead connection from SIP RFC 3263 failover. TCP connect-then-send needs no `onConnect` round-trip; setup failures surface via `onClose` with a deterministic setup code. |
+| Send validation (CF-H1) | Engines reject a send to an unknown or closed session (`sessionSendable`); both engines also admit a sid still connecting and buffer its data | A dropped-but-`true` send masked a dead connection from SIP RFC 3263 failover. Connect-then-send needs no `onConnect` round-trip; setup failures surface via `onClose` with a deterministic setup code. |
 | Deterministic setup-close codes | Central relabel in `closeNow`; explicit `sysErrno`; connect timeout = `Connect`/`ETIMEDOUT` | A consumer can fail over on `Connect`/`TLSHandshake` (zero bytes sent) and tell a handshake timeout/abort from a verify failure without parsing message text. |
 | Stream overflow closes | TCP/TLS ignore `closeOnBackpressure` | Dropping a queued payload silently corrupts a byte stream; closing surfaces the failure. |
 | Split-header pattern | `transport.hpp` (light) + `transport_impl.hpp` (one TU) | No epoll/OpenSSL leakage into consumers. `transport_types.hpp` is OpenSSL-include-free. |
