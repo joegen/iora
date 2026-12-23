@@ -179,7 +179,7 @@ TEST_CASE("C2: maxPendingSyncOps rejects excess sync ops (connectSync)", "[trans
     {
       if (thread.joinable())
       {
-        transport.stop(); // wakes the parked connectSync via the teardown fence
+        transport.stop(); // shutdownDrain's onClose (ShuttingDown) completes the parked connectSync
         thread.join();
       }
     }
@@ -192,7 +192,7 @@ TEST_CASE("C2: maxPendingSyncOps rejects excess sync ops (connectSync)", "[trans
   REQUIRE(second.isErr());
   REQUIRE(second.error().code == TransportError::TooManyPendingSyncOps);
 
-  t->stop(); // wakes the parked connectSync via the teardown fence
+  t->stop(); // shutdownDrain's onClose (ShuttingDown) completes the parked connectSync
   REQUIRE(waitFor([&] { return firstDone.load(); }, 5000ms));
   first.join();
 }

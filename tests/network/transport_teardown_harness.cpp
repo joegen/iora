@@ -223,21 +223,25 @@ void s7_two_waiters()
   SessionId sid = connectToPeer(*t, peer);
   CHECK(t->setReadMode(sid, ReadMode::Sync));
 
+  std::atomic<bool> w1Ok{false};
   std::thread w1(
     [&]
     {
       char b[16];
       std::size_t l = sizeof(b);
-      t->receiveSync(sid, b, l, 500ms); // parks then times out
+      auto res = t->receiveSync(sid, b, l, 3000ms); // parks until the peer sends
+      w1Ok = res.isOk() && l == 1;
     });
-  CHECK(waitForParkedReceive(*t, 400ms)); // w1 is parked
+  CHECK(waitForParkedReceive(*t, 2900ms)); // w1 is parked
 
   char b2[16];
   std::size_t l2 = sizeof(b2);
   auto r = t->receiveSync(sid, b2, l2, 200ms);
   CHECK(r.isErr());
   CHECK(r.error().code == TransportError::Cancelled); // single-waiter rejection
+  peer.send("X"); // wake w1 on purpose; its timeout no longer ends the test
   w1.join();
+  CHECK(w1Ok); // the parked waiter was w1, and it still receives
 }
 
 // S9 (+ S8 observable contract): pure timeout on a still-open session returns
@@ -264,13 +268,12 @@ void s9_timeout()
   CHECK(elapsed < 1500ms);
 }
 
-// S3f: destroy while a receiveSync is parked (50 runs, 2 s receive timeout). The teardown
-// handshake waits the parked waiter out, and the waiter returns an error. A fresh
-// receiveSync that arrives after teardown has begun cannot be tested through the public
-// API (see S3e): the call would run on a freed object.
-void s3f_receive_entry_fence_under_stress()
+// Destroy the Transport while a receiveSync is parked, `runs` times. The teardown
+// handshake must wait the waiter out; ASan must report NO use-after-free, and the
+// waiter returns an error.
+void destroyDuringParkedReceive(int runs, std::chrono::milliseconds receiveTimeout)
 {
-  for (int i = 0; i < 50; ++i)
+  for (int i = 0; i < runs; ++i)
   {
     auto t = Transport::tcp(TransportConfig{});
     CHECK(t->start().isOk());
@@ -280,16 +283,17 @@ void s3f_receive_entry_fence_under_stress()
 
     Transport *raw = t.get(); // the worker must not read t, which this thread resets
     std::thread w(
-      [raw, sid]
+      [raw, sid, receiveTimeout]
       {
-        char b[16];
+        char b[64];
         std::size_t l = sizeof(b);
-        auto r = raw->receiveSync(sid, b, l, 2000ms);
-        // Must return cleanly (PeerClosed via stop()'s onClose, or ShuttingDown);
-        // never crash / UAF.
+        auto r = raw->receiveSync(sid, b, l, receiveTimeout);
+        // PeerClosed (normal-stop drain-then-EOF) or ShuttingDown — never UAF.
+        // The specific PeerClosed-after-clean-drain contract is asserted by s1's
+        // second receiveSync (L-A); here we only require no UAF under stress.
         CHECK(r.isErr());
       });
-    const bool parked = waitForParkedReceive(*t, 1900ms);
+    const bool parked = waitForParkedReceive(*t, receiveTimeout - 100ms);
     CHECK(parked);
     if (!parked)
     {
@@ -301,41 +305,21 @@ void s3f_receive_entry_fence_under_stress()
   }
 }
 
+// S3f: destroy while a receiveSync is parked (50 runs, 2 s receive timeout). The teardown
+// handshake waits the parked waiter out, and the waiter returns an error. A fresh
+// receiveSync that arrives after teardown has begun cannot be tested through the public
+// API (see S3e): the call would run on a freed object.
+void s3f_destroy_during_park_short_timeout()
+{
+  destroyDuringParkedReceive(50, 2000ms);
+}
+
 // S3b: STRESS — destroy the Transport while a receiveSync is parked. The teardown
 // handshake must wait the waiter out; ASan must report NO use-after-free, and the
 // waiter returns cleanly. This is the primary teardown-UAF gate (N-1).
 void s3b_destroy_during_park_stress()
 {
-  for (int i = 0; i < 80; ++i)
-  {
-    auto t = Transport::tcp(TransportConfig{});
-    CHECK(t->start().isOk());
-    RawPeer peer;
-    SessionId sid = connectToPeer(*t, peer);
-    CHECK(t->setReadMode(sid, ReadMode::Sync));
-
-    Transport *raw = t.get(); // the worker must not read t, which this thread resets
-    std::thread w(
-      [raw, sid]
-      {
-        char b[64];
-        std::size_t l = sizeof(b);
-        auto r = raw->receiveSync(sid, b, l, 3000ms);
-        // PeerClosed (normal-stop drain-then-EOF) or ShuttingDown — never UAF.
-        // The specific PeerClosed-after-clean-drain contract is asserted by s1's
-        // second receiveSync (L-A); here we only require no UAF under stress.
-        CHECK(r.isErr());
-      });
-    const bool parked = waitForParkedReceive(*t, 2900ms);
-    CHECK(parked);
-    if (!parked)
-    {
-      w.join(); // a late receiveSync must not meet a destroyed Transport
-      continue;
-    }
-    t.reset(); // destroy while the receiveSync is parked
-    w.join();
-  }
+  destroyDuringParkedReceive(80, 3000ms);
 }
 
 /// A loopback listener whose accept queue is full: a further connect gets no answer. A copy of
@@ -1095,7 +1079,7 @@ int main()
   run("s3d_connect_sync_fail_balance", s3d_connect_sync_fail_balance);
   run("s6_gc_during_flush", s6_gc_during_flush);
   run("s3e_connect_entry_fence_stress", s3e_connect_entry_fence_stress);
-  run("s3f_receive_entry_fence_under_stress", s3f_receive_entry_fence_under_stress);
+  run("s3f_destroy_during_park_short_timeout", s3f_destroy_during_park_short_timeout);
   run("s3b_destroy_during_park_stress", s3b_destroy_during_park_stress);
   run("s3c_connect_during_teardown_stress", s3c_connect_during_teardown_stress);
   run("s6b_teardown_during_flush_stress", s6b_teardown_during_flush_stress);
