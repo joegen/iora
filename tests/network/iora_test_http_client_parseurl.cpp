@@ -240,8 +240,8 @@ TEST_CASE("parseUrl treats an out-of-range dotted quad as a reg-name, not an IP 
   dnsConfig.tcpPort = dnsPort;
   MockDnsServer dns(dnsConfig);
   REQUIRE(dns.start());
-  dns.addRecord({"999.999.999.999", "A", "127.0.0.1", 60});
-  dns.addRecord({"999.999.999.999", "AAAA", "::1", 60});
+  dns.addRecord({"999.999.999.999", "A", "127.0.0.1"});
+  dns.addRecord({"999.999.999.999", "AAAA", "::1"});
   testnet::RefusingEndpoint refusing;
 
   HttpClient client(cfg());
