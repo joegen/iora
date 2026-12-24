@@ -403,6 +403,8 @@ TEST_CASE("gzip request server: decode enabled round-trip + list handling",
     const std::string resp = testnet::rawHttpRequest(server.port(), reqBytes);
     REQUIRE(resp.find("HTTP/1.1 204") != std::string::npos);
     REQUIRE(resp.find("Allow: POST, OPTIONS") != std::string::npos);
+    // no CORS preflight answer (header names compare case-insensitively)
+    REQUIRE(iora::core::StringUtils::toLower(resp).find("access-control-") == std::string::npos);
   }
 }
 
@@ -698,6 +700,7 @@ TEST_CASE("gzip request: request-compression cache is concurrency-safe",
   constexpr int kThreads = 8;
   constexpr int kIters = 1000;
   std::atomic<bool> go{false};
+  std::atomic<int> wrongAnswers{0};
   std::vector<std::thread> threads;
   for (int t = 0; t < kThreads; ++t)
   {
@@ -713,7 +716,10 @@ TEST_CASE("gzip request: request-compression cache is concurrency-safe",
         for (int i = 0; i < kIters; ++i)
         {
           (void)iora::rpc::JsonRpcClientTestAccess::callShouldCompress(client, shared);
-          (void)iora::rpc::JsonRpcClientTestAccess::callShouldCompress(client, mine);
+          if (!iora::rpc::JsonRpcClientTestAccess::callShouldCompress(client, mine))
+          {
+            wrongAnswers.fetch_add(1, std::memory_order_relaxed); // nobody latches this origin
+          }
           if ((i & 1) == 0)
           {
             iora::rpc::JsonRpcClientTestAccess::callLatchOff(client, shared);
@@ -730,5 +736,17 @@ TEST_CASE("gzip request: request-compression cache is concurrency-safe",
   {
     th.join();
   }
-  SUCCEED("cache access is serialized (clean under TSan with the leaf mutex)");
+  using Access = iora::rpc::JsonRpcClientTestAccess;
+  CHECK(wrongAnswers.load() == 0);
+  for (int t = 0; t < kThreads; ++t)
+  {
+    const std::string mine = "http://origin-" + std::to_string(t) + ":9";
+    CHECK_FALSE(Access::isRequestOriginLatchedOff(client, mine));
+  }
+  // The entry of the shared origin still works after the storm.
+  Access::callLatchOff(client, "http://shared:9");
+  CHECK(Access::isRequestOriginLatchedOff(client, "http://shared:9"));
+  CHECK_FALSE(Access::callShouldCompress(client, "http://shared:9"));
+  Access::expireRequestCompressionTtl(client, "http://shared:9");
+  CHECK(Access::callShouldCompress(client, "http://shared:9"));
 }

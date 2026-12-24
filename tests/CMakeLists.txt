@@ -105,6 +105,8 @@ set(NETWORK_TESTS
     network/iora_test_http_client_cancel
     network/iora_test_tcp_engine
     network/iora_test_tcp_engine_teardown_race
+    # Not Catch2: it has its own main() and its own checks.
+    network/transport_teardown_harness
     network/iora_test_tcp_rapid_send
     network/iora_test_tcp_engine_timers
     network/iora_test_udp_engine
@@ -346,6 +348,23 @@ endfunction()
 foreach(test_path ${ALL_TESTS})
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${test_path}.cpp")
         create_individual_test(${test_path})
+    endif()
+endforeach()
+
+if(IORA_BUILD_NETWORK_TESTS AND TEST network::transport_teardown_harness)
+    # Its own watchdog ends it after 180 s; this is the limit behind it.
+    set_tests_properties(network::transport_teardown_harness PROPERTIES TIMEOUT 240)
+endif()
+
+# These race a teardown or an unload against other threads. A hang must fail the test here and not
+# wait for the ctest default of 1500 s.
+foreach(_teardown_race_test
+        network::iora_test_tcp_engine_teardown_race
+        network::iora_test_udp_engine_teardown_race
+        service::iora_test_plugin_drain
+        web::test_channels_concurrency)
+    if(TEST ${_teardown_race_test})
+        set_tests_properties(${_teardown_race_test} PROPERTIES TIMEOUT 120)
     endif()
 endforeach()
 
@@ -675,6 +694,8 @@ set(IORA_SANITIZED_TEST_TARGETS
     iora_test_tcp_connect_then_send
     iora_test_tcp_setup_close_codes
     iora_test_tcp_engine_stale_event
+    transport_teardown_harness
+    test_channels_concurrency
     iora_test_transport_observe
     iora_test_transport_sid_surfacing
     iora_test_udp_connect_then_send

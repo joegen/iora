@@ -11,13 +11,8 @@
 // that is now fixed — CATCH_BUILD_STATIC_LIBRARY=ON in cmake/Dependencies.cmake
 // builds Catch2WithMain on the FetchContent path — but the standalone +
 // negative-control-toggle build remains the right shape for this harness.)
-// Build (ASan; TSan cannot run here — the container blocks the
-// personality(ADDR_NO_RANDOMIZE) change TSan needs):
-//
-//   g++ -std=c++17 -fsanitize=address -g -O1 -pthread \
-//       -I/workspace/iora/include \
-//       tests/network/transport_teardown_harness.cpp -o /tmp/tt_harness \
-//       -lssl -lcrypto
+// ctest runs it as network::transport_teardown_harness. For the sanitizers configure
+// with IORA_ENABLE_ASAN or IORA_ENABLE_TSAN.
 //
 // ASan catches the teardown use-after-free: Impl is heap-allocated, so a woken
 // waiter locking the freed syncMutex / touching freed receiveBuffers is a
@@ -450,7 +445,7 @@ void s2_gc_during_park()
     {
       char b[64];
       std::size_t l = sizeof(b);
-      auto r = t->receiveSync(sidA, b, l, 2000ms);
+      auto r = t->receiveSync(sidA, b, l, 30s); // the send below ends the wait
       if (r.isOk())
       {
         got.assign(b, l);
@@ -498,57 +493,79 @@ void s3d_connect_sync_fail_balance()
   // If activeConnects had leaked, this teardown would hang (caught by the
   // surrounding test timeout).
   t.reset();
-  CHECK(true);
 }
 
 // S6: GC-during-flush (C-1 gate) — a Sync->Async flush blocks in its onData
-// callback (flushing=true, lock released), while OTHER sessions are closed to
-// force GC; the flushing entry must NOT be erased and all buffered bytes must be
-// delivered to the flush callback.
+// callback (flushing=true, lock released). Its own session closes, and then enough
+// OTHER sessions close to force GC. GC takes only entries of closed sessions, and it
+// must NOT take the flushing one: after the flush, receiveSync must still find the
+// entry and report PeerClosed. Without the entry it waits until its timeout.
 void s6_gc_during_flush()
 {
+  constexpr int OTHERS = 16;
   TransportConfig cfg;
   cfg.syncBufferGcThreshold = 8;
-  auto t = Transport::tcp(cfg);
   std::atomic<int> delivered{0};
+  std::atomic<int> closes{0};
   std::atomic<bool> inCb{false};
   std::atomic<bool> release{false};
+  std::thread::id callbackThread;
+  auto t = Transport::tcp(cfg);
   t->onData(
     [&](SessionId, iora::core::BufferView d, std::chrono::steady_clock::time_point)
     {
-      inCb = true;
+      callbackThread = std::this_thread::get_id();
       delivered += static_cast<int>(d.size());
+      inCb = true;
       while (!release)
       {
         std::this_thread::sleep_for(1ms);
       }
     });
+  t->onClose([&](SessionId, const TransportErrorInfo &) { ++closes; });
+  const auto waitForCloses = [&closes](int count)
+  {
+    for (int i = 0; i < 5000 && closes.load() < count; ++i)
+    {
+      std::this_thread::sleep_for(1ms);
+    }
+    return closes.load() >= count;
+  };
   CHECK(t->start().isOk());
   RawPeer peer;
   SessionId sid = connectToPeer(*t, peer);
   CHECK(t->setReadMode(sid, ReadMode::Sync));
-  peer.send("PAYLOAD"); // 7 bytes buffered in Sync mode
-  std::this_thread::sleep_for(5ms);
+  peer.send("PAYLOAD");
+  char first[1];
+  std::size_t len = sizeof(first);
+  CHECK(t->receiveSync(sid, first, len, 2000ms).isOk()); // "AYLOAD" is now in the sync buffer
 
   std::thread flusher([&] { t->setReadMode(sid, ReadMode::Async); });
+  const std::thread::id flusherId = flusher.get_id();
   while (!inCb)
   {
     std::this_thread::yield();
   }
-  // Flush is mid-callback (flushing=true). Force GC by closing many sessions.
+  // The flush is in its callback. Close its session first, so that GC could take the entry.
+  peer.closeConn();
+  CHECK(waitForCloses(1));
   std::vector<std::unique_ptr<RawPeer>> peers;
-  for (int i = 0; i < 16; ++i)
+  for (int i = 0; i < OTHERS; ++i)
   {
     auto p = std::make_unique<RawPeer>();
     SessionId s = connectToPeer(*t, *p);
     t->setReadMode(s, ReadMode::Sync);
     p->closeConn();
     peers.push_back(std::move(p));
-    std::this_thread::sleep_for(1ms);
   }
+  CHECK(waitForCloses(1 + OTHERS)); // GC has run by now
   release = true; // let the flush finish
   flusher.join();
-  CHECK(delivered >= 7); // the buffered PAYLOAD was delivered, not GC'd away
+  CHECK(callbackThread == flusherId); // the flush made the call, not the I/O thread
+  CHECK(delivered == 6);
+  len = sizeof(first);
+  const auto r = t->receiveSync(sid, first, len, 500ms);
+  CHECK(r.isErr() && r.error().code == TransportError::PeerClosed); // not Timeout
 }
 
 // S3e: connectSync concurrent with a reference drop (safe stress). NOTE on the
@@ -589,7 +606,7 @@ void s3e_connect_entry_fence_stress()
 }
 
 // S6b: teardown-during-flush — block a setReadMode flush inside the onData
-// callback, then destroy the Transport on another thread. The handshake must
+// callback, then destroy the Transport on this thread. The handshake must
 // wait the flusher out (activeFlushes gate); ASan must report no use-after-free.
 void s6b_teardown_during_flush_stress()
 {
@@ -598,41 +615,44 @@ void s6b_teardown_during_flush_stress()
     auto t = Transport::tcp(TransportConfig{});
     std::atomic<bool> inCallback{false};
     std::atomic<bool> release{false};
+    std::thread::id callbackThread;
     // onData callback blocks (simulating a slow consumer) so the Sync->Async
     // flush is in-progress (lock released) when teardown begins.
     t->onData(
       [&](SessionId, iora::core::BufferView, std::chrono::steady_clock::time_point)
       {
+        callbackThread = std::this_thread::get_id();
         inCallback = true;
         while (!release)
         {
           std::this_thread::sleep_for(1ms);
         }
       });
+    // Teardown stops the engine first, and that closes the session. So the callback is
+    // released only when teardown has really begun, while the flush is still in it.
+    t->onClose([&](SessionId, const TransportErrorInfo &) { release = true; });
     CHECK(t->start().isOk());
     RawPeer peer;
     SessionId sid = connectToPeer(*t, peer);
     CHECK(t->setReadMode(sid, ReadMode::Sync));
-    peer.send("DATA"); // buffered in Sync mode
-    std::this_thread::sleep_for(5ms);
+    peer.send("DATA");
+    char first[1];
+    std::size_t len = sizeof(first);
+    CHECK(t->receiveSync(sid, first, len, 2000ms).isOk()); // "ATA" is now in the sync buffer
 
-    // Flush on a worker: Sync->Async drains "DATA" via the (blocking) onData cb.
-    std::thread flusher([&] { t->setReadMode(sid, ReadMode::Async); });
+    // Flush on a worker: Sync->Async drains "ATA" via the (blocking) onData cb.
+    std::atomic<bool> flushResult{true};
+    Transport *transport = t.get(); // the reset below writes t
+    std::thread flusher([&] { flushResult = transport->setReadMode(sid, ReadMode::Async); });
+    const std::thread::id flusherId = flusher.get_id();
     while (!inCallback)
     {
       std::this_thread::yield();
     }
-    // Destroy on another thread while the flush is blocked in the callback.
-    std::thread destroyer(
-      [&]
-      {
-        std::this_thread::sleep_for(2ms);
-        release = true; // let the flush proceed so teardown can complete
-        t.reset();
-      });
+    t.reset(); // destroy while the flush is blocked in the callback
     flusher.join();
-    destroyer.join();
-    CHECK(true); // no ASan UAF
+    CHECK(callbackThread == flusherId); // the flush made the call, not the I/O thread
+    CHECK(!flushResult);                // the flush saw the teardown and gave up
   }
 }
 
@@ -1003,7 +1023,7 @@ void guard_gating_io_thread()
              });
   CHECK(t->start().isOk());
   RawPeer peer;
-  SessionId sid = connectToPeer(*t, peer);
+  connectToPeer(*t, peer);
   peer.send("X"); // -> onData on the I/O thread (running==true)
   for (int i = 0; i < 2000 && !dataRan; ++i)
   {

@@ -286,37 +286,41 @@ TEST_CASE("ThreadPool cleanup: Rapid scale up/down doesn't leak", "[threadpool][
 
 TEST_CASE("ThreadPool cleanup: Shutdown with zombie threads", "[threadpool][cleanup][shutdown]")
 {
+  std::atomic<int> started{0};
+  std::atomic<int> finished{0};
+  std::atomic<bool> complete{false};
   {
     ThreadPool pool(2, 6, std::chrono::milliseconds(100));
-
-    std::atomic<int> started{0};
-    std::atomic<bool> complete{false};
 
     // Scale up
     for (int i = 0; i < 6; ++i)
     {
-      pool.enqueue([&started, &complete]()
+      pool.enqueue([&started, &finished, &complete]()
                    {
                      started.fetch_add(1);
                      while (!complete.load())
                      {
                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
                      }
+                     finished.fetch_add(1);
                    });
     }
 
-    iora::test::waitFor([&]() { return started.load() >= 6; }, std::chrono::seconds(5));
+    const bool allStarted =
+      iora::test::waitFor([&]() { return started.load() >= 6; }, std::chrono::seconds(5));
+    const auto grownTo = pool.getTotalThreadCount();
+    complete.store(true); // before any REQUIRE: ~ThreadPool joins the tasks
+    REQUIRE(allStarted);
+    REQUIRE(grownTo == 6);
 
-    // Let some threads idle out
-    complete.store(true);
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    // Let at least one thread idle out; at least two (the initial size) stay
+    REQUIRE(iora::test::waitFor([&]() { return pool.getTotalThreadCount() < 6; }));
+    REQUIRE(pool.getTotalThreadCount() >= 2);
 
-    // Now destroy the pool - should handle both live and zombie threads
-    // (This tests that destructor can clean up properly)
+    // Now destroy the pool - should handle both live and exited threads
   }
 
-  // If we get here without hanging or crashing, cleanup worked
-  SUCCEED("Pool destroyed cleanly with mixed live/idle threads");
+  REQUIRE(finished.load() == 6); // the pool was destroyed after every task ended
 }
 
 TEST_CASE("ThreadPool cleanup: initial==max prevents idle exit", "[threadpool][cleanup][no-shrink-floor]")

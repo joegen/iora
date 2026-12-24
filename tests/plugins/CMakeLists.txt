@@ -4,6 +4,9 @@
 create_iora_plugin_target(testplugin
     SOURCES TestPlugin.cpp
 )
+# GCC makes some header statics unique symbols, and glibc never unmaps a library that was the
+# first to define one. iora_test_plugin_drain can see a use after dlclose only after a real unmap.
+target_compile_options(testplugin PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>)
 
 # Create dependency test plugins
 create_iora_plugin_target(baseplugin
@@ -16,19 +19,6 @@ create_iora_plugin_target(dependentplugin
 
 create_iora_plugin_target(chainedplugin
     SOURCES ChainedPlugin.cpp
-)
-
-# Create cycle test plugins
-create_iora_plugin_target(cycleplugina
-    SOURCES CyclePluginA.cpp
-)
-
-create_iora_plugin_target(cyclepluginb
-    SOURCES CyclePluginB.cpp
-)
-
-create_iora_plugin_target(cyclepluginc
-    SOURCES CyclePluginC.cpp
 )
 
 # Singleton isolation probe plugin
@@ -101,19 +91,6 @@ create_iora_plugin_target(unloaddepstdthrowplugin
 )
 create_iora_plugin_target(onunloadrecordplugin
     SOURCES OnUnloadRecordPlugin.cpp
-)
-
-# Indirect cycle test plugins
-create_iora_plugin_target(indirectcyclea
-    SOURCES IndirectCycleA.cpp
-)
-
-create_iora_plugin_target(indirectcycleb
-    SOURCES IndirectCycleB.cpp
-)
-
-create_iora_plugin_target(indirectcyclec
-    SOURCES IndirectCycleC.cpp
 )
 
 # API-module reverse-map probes (tracker 2026-09-07-8,

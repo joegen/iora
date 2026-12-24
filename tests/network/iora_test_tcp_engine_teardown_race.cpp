@@ -4,13 +4,13 @@
 //
 // Hazard A (this file): the _eventFd data race (enqueue ::write vs shutdownDrain
 // ::close) and the post-teardown enqueue semantics, including the addListener
-// check-then-enqueue promise TOCTOU (DD-5). These are driven DETERMINISTICALLY
-// (barrier-landed enqueues in the stop()/join window), not by TSan timing luck,
-// so the suite is a real regression guard under both TSan and ASan.
+// check-then-enqueue promise TOCTOU (DD-5). In the storms every worker goes on until
+// its call is refused, so the calls always meet the teardown. The two moments that are
+// too short for a storm are forced with an AllocationStop (engine_teardown_storm.hpp).
 //
 // Hazard B (self-destruct-vs-enqueue lifetime) is exercised by the standalone
-// transport_teardown_harness.cpp (Transport level + IORA_DISABLE_SELFDESTRUCT
-// negative control), not here.
+// transport_teardown_harness.cpp (Transport level, with the negative control
+// IORA_DISABLE_SELFDESTRUCT_DEFERRAL), not here.
 //
 // Threading discipline (per sibling trackers 2026-06-14-2/-5 and Catch2's
 // single-thread contract): NO Catch2 macro runs on a worker/I/O thread. Worker
@@ -33,6 +33,7 @@
 #define CATCH_CONFIG_MAIN
 #include <catch2/catch.hpp>
 #include "iora/network/detail/tcp_engine.hpp"
+#include "engine_teardown_storm.hpp"
 #include "iora_test_fd_reuse_probe.hpp"
 #include "iora_test_net_utils.hpp"
 #include "test_helpers.hpp"
@@ -40,26 +41,14 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstring>
-#include <future>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
-#include <vector>
 
-using namespace std::chrono_literals;
 using TcpEngine = iora::network::TcpEngine;
 using TransportConfig = iora::network::TransportConfig;
 using TlsMode = iora::network::TlsMode;
 using SessionId = iora::network::SessionId;
-
-// Spin both threads to a shared release point so the enqueue and the stop fire
-// as close to simultaneously as possible — maximizing the chance of landing in
-// the stop()/shutdownDrain teardown window on each iteration.
-namespace
-{
-using fdreuse::spinUntil; // shared release-barrier spin (see iora_test_fd_reuse_probe.hpp)
-} // namespace
 
 // Hazard A: enqueue()'s _eventFd wakeup-write must be serialized with
 // shutdownDrain()'s _eventFd close, and post-teardown enqueue must be rejected
@@ -70,51 +59,7 @@ using fdreuse::spinUntil; // shared release-barrier spin (see iora_test_fd_reuse
 TEST_CASE("TcpEngine stop() concurrent with enqueue storm tears down cleanly",
           "[tcp][teardown][race]")
 {
-  constexpr int kIters = 40;
-  constexpr int kWorkers = 4;
-  constexpr int kPerWorker = 200;
-
-  for (int iter = 0; iter < kIters; ++iter)
-  {
-    TransportConfig cfg{};
-    TcpEngine tx{cfg};
-    REQUIRE(tx.start().isOk());
-
-    std::atomic<bool> go{false};
-    std::vector<std::thread> workers;
-    workers.reserve(kWorkers);
-    for (int w = 0; w < kWorkers; ++w)
-    {
-      workers.emplace_back(
-        [&]
-        {
-          spinUntil(go);
-          const char buf[4] = {'p', 'i', 'n', 'g'};
-          for (int i = 0; i < kPerWorker; ++i)
-          {
-            // Bogus session ids: send()/close() enqueue Send/Close commands that
-            // race stop()'s teardown. The I/O thread ignores unknown sids; the
-            // point is the enqueue() ::write-vs-close serialization, not delivery.
-            (void)tx.send(static_cast<SessionId>(1000 + i), buf, sizeof(buf));
-            (void)tx.close(static_cast<SessionId>(1000 + i));
-          }
-        });
-    }
-
-    go.store(true, std::memory_order_release);
-    std::this_thread::sleep_for(1ms); // let enqueuers ramp up, then stop into the window
-    tx.stop();
-    for (auto &t : workers)
-    {
-      t.join();
-    }
-
-    // After teardown the command queue is closed: a further enqueue must be
-    // safely REJECTED (returns false, no ::write(-1), no crash) — DD-2/DD-5.
-    const char buf[2] = {'x', 'y'};
-    REQUIRE_FALSE(tx.send(static_cast<SessionId>(42), buf, sizeof(buf)));
-  }
-  SUCCEED("stop()-vs-enqueue storm completed without crash across all iterations");
+  engine_storm::stopDuringEnqueueStorm<TcpEngine>();
 }
 
 // Hazard A / DD-5: addListener's synchronous branch does check-then-enqueue
@@ -125,39 +70,20 @@ TEST_CASE("TcpEngine stop() concurrent with enqueue storm tears down cleanly",
 // many times and asserts the call ALWAYS RETURNS (success or error), never hangs.
 TEST_CASE("TcpEngine addListener racing stop never deadlocks", "[tcp][teardown][race]")
 {
-  constexpr int kIters = 40;
-  for (int iter = 0; iter < kIters; ++iter)
+  engine_storm::stopDuringAddListener<TcpEngine>();
+}
+
+TEST_CASE("TcpEngine addListener returns when its command meets the teardown",
+          "[tcp][teardown][race]")
+{
+  SECTION("the queue is closed already")
   {
-    TransportConfig cfg{};
-    TcpEngine tx{cfg};
-    REQUIRE(tx.start().isOk());
-    const auto port = testnet::getFreePortTCP();
-
-    std::atomic<bool> go{false};
-    std::thread stopper(
-      [&]
-      {
-        spinUntil(go);
-        tx.stop();
-      });
-
-    auto fut = std::async(std::launch::async,
-      [&]
-      {
-        spinUntil(go);
-        return tx.addListener("127.0.0.1", port, TlsMode::None);
-      });
-
-    go.store(true, std::memory_order_release);
-
-    // The addListener call MUST return; a hang means the promise TOCTOU deadlock
-    // regressed. 10s is a generous watchdog (the call is sub-millisecond when correct).
-    const bool returned = (fut.wait_for(10s) == std::future_status::ready);
-    stopper.join();
-    REQUIRE(returned);
-    (void)fut.get(); // ok() or err(ShuttingDown)/err(Bind) — both acceptable
+    engine_storm::addListenerQueuesDuringTeardown<TcpEngine>(false);
   }
-  SUCCEED("addListener never deadlocked across stop races");
+  SECTION("the teardown has looked at the queue for the last time, and closes it next")
+  {
+    engine_storm::addListenerQueuesDuringTeardown<TcpEngine>(true);
+  }
 }
 
 // DD-5: value-returning public methods must SURFACE the closed-queue reject, not
@@ -411,18 +337,25 @@ TEST_CASE("TcpEngine send() racing closeNow() on a live session (closed atomic)"
           "[tcp][teardown][race]")
 {
   constexpr int kIters = 30;
-  constexpr int kSenders = 3;
   for (int iter = 0; iter < kIters; ++iter)
   {
     RawTcpListener peer;
-    TcpEngine tx{TransportConfig{}};
     std::atomic<bool> connected{false};
     std::atomic<SessionId> connSid{0};
+    std::atomic<int> closes{0};
+    TcpEngine tx{TransportConfig{}};
     Callbacks cbs{};
     cbs.onConnect = [&](SessionId sid, const TransportAddress &)
     {
       connSid.store(sid);
       connected.store(true);
+    };
+    cbs.onClose = [&](SessionId sid, const iora::network::TransportErrorInfo &)
+    {
+      if (sid == connSid.load())
+      {
+        closes.fetch_add(1);
+      }
     };
     tx.setCallbacks(std::move(cbs));
 
@@ -432,32 +365,10 @@ TEST_CASE("TcpEngine send() racing closeNow() on a live session (closed atomic)"
     REQUIRE(waitFor([&] { return connected.load(); }));
     const SessionId sid = connSid.load();
 
-    std::atomic<bool> go{false};
-    std::vector<std::thread> senders;
-    senders.reserve(kSenders);
-    for (int s = 0; s < kSenders; ++s)
-    {
-      senders.emplace_back(
-        [&]
-        {
-          spinUntil(go);
-          const char buf[4] = {'p', 'i', 'n', 'g'};
-          for (int j = 0; j < 400; ++j)
-          {
-            (void)tx.send(sid, buf, sizeof(buf)); // sessionSendable() reads closed
-          }
-        });
-    }
-    go.store(true, std::memory_order_release);
-    std::this_thread::sleep_for(1ms); // let the senders read closed first
-    (void)tx.close(sid);              // closeNow() on the I/O thread writes closed
-    for (auto &t : senders)
-    {
-      t.join();
-    }
+    engine_storm::closeDuringSendStorm(tx, sid);
     tx.stop();
+    REQUIRE(closes.load() == 1); // one onClose for the session, with every sender still sending
   }
-  SUCCEED("send() vs closeNow() closed-race storm completed without crash");
 }
 
 // Regression (tracker 2026-09-15-3, round-2 cpp17 HIGH): shutdownDrain must erase a

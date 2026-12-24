@@ -544,25 +544,19 @@ TEST_CASE("Performance benchmarks", "[benchmark][performance]")
     }
     auto rawTime = std::chrono::high_resolution_clock::now() - start;
 
-    // Pool should be faster (or at least not significantly slower)
-    auto poolMs = std::chrono::duration_cast<std::chrono::microseconds>(poolTime).count();
-    auto rawMs = std::chrono::duration_cast<std::chrono::microseconds>(rawTime).count();
+    // The times depend on the host, so they are only shown.
+    using std::chrono::duration_cast;
+    using std::chrono::microseconds;
+    INFO("Pool time: " << duration_cast<microseconds>(poolTime).count() << "μs, Raw time: "
+                       << duration_cast<microseconds>(rawTime).count() << "μs");
 
-    // Pool may be slower than raw allocation due to synchronization overhead
-    // The main benefit is reduced allocator contention in multi-threaded scenarios
-    INFO("Pool time: " << poolMs << "μs, Raw time: " << rawMs << "μs");
-
-    // Instead of asserting performance, just verify the pool works correctly
-    // Performance benefits are more visible under concurrent access
-    REQUIRE(poolMs > 0); // Pool completed successfully
-    REQUIRE(rawMs > 0);  // Raw allocation completed successfully
-
-    // Log the ratio for information
-    double ratio = static_cast<double>(poolMs) / static_cast<double>(rawMs);
-    INFO("Pool/Raw ratio: " << ratio << "x");
-
-    // The test passes as long as both approaches work
-    SUCCEED("Pool performance test completed successfully");
+    // The pool must have served every acquire from its 100 objects.
+    const auto stats = pool.getStats();
+    CHECK(stats.totalCreated == 100);
+    CHECK(stats.totalAcquired == 100 + iterations);
+    CHECK(stats.totalReleased == 100 + iterations);
+    CHECK(stats.totalDestroyed == 0);
+    CHECK(stats.available == 100);
   }
 }
 

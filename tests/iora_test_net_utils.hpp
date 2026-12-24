@@ -240,6 +240,55 @@ inline bool ipv6OnlyNameAvailable(const char *name, int sockType)
   return r.hasV6 && !r.hasV4;
 }
 
+/// \brief The names that /etc/hosts gives to ::1; which ones exist differs between hosts. Look up
+/// only these: a name that is not in the file can cause a query to a DNS server.
+inline std::vector<std::string> ipv6LoopbackNames()
+{
+  std::vector<std::string> names;
+  std::ifstream hosts("/etc/hosts");
+  std::string line;
+  while (std::getline(hosts, line))
+  {
+    std::istringstream row(line.substr(0, line.find('#')));
+    std::string address;
+    std::string name;
+    if (row >> address && address == "::1")
+    {
+      while (row >> name)
+      {
+        names.push_back(name);
+      }
+    }
+  }
+  return names;
+}
+
+/// \brief The first of these names that resolves to an IPv6 address first; empty if none does.
+inline std::string findIpv6FirstName(int sockType)
+{
+  for (const std::string &name : ipv6LoopbackNames())
+  {
+    if (firstResolvedFamily(name.c_str(), sockType) == AF_INET6)
+    {
+      return name;
+    }
+  }
+  return {};
+}
+
+/// \brief The first of these names that resolves to IPv6 only; empty if none does.
+inline std::string findIpv6OnlyName(int sockType)
+{
+  for (const std::string &name : ipv6LoopbackNames())
+  {
+    if (ipv6OnlyNameAvailable(name.c_str(), sockType))
+    {
+      return name;
+    }
+  }
+  return {};
+}
+
 /// \brief A port bound (not listening) on BOTH loopback families, with the sockets
 /// held open. The single primitive behind probeDualLoopbackPort AND
 /// DualRefusingEndpoint, so their retry/ordering/errno rules can never drift apart.

@@ -168,6 +168,23 @@ bool waitFor(Predicate pred, std::chrono::milliseconds timeout = std::chrono::mi
   return true;
 }
 
+/// \brief Like waitFor, but yields between two looks instead of sleeping 10 ms: for a race that
+/// would be over by then. Returns the last value of \p pred.
+template <typename Predicate>
+bool yieldUntil(Predicate pred, std::chrono::milliseconds timeout = std::chrono::seconds(10))
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!pred())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return pred();
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
 /// \brief Helper to generate random strings for testing
 inline std::string generateRandomString(size_t length = 10)
 {

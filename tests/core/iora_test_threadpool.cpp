@@ -230,15 +230,29 @@ TEST_CASE("ThreadPool handles exceptions with handler", "[threadpool][exception-
 //
 TEST_CASE("ThreadPool shrinks idle threads", "[threadpool][scaling-down]")
 {
+  std::atomic<int> started{0};
+  std::atomic<bool> release{false};
   iora::core::ThreadPool pool(2, 4, std::chrono::milliseconds(100)); // idleTimeout = 100ms
 
   for (int i = 0; i < 4; ++i)
   {
-    pool.enqueue([]() { std::this_thread::sleep_for(std::chrono::milliseconds(50)); });
+    pool.enqueue(
+      [&]()
+      {
+        started.fetch_add(1);
+        while (!release.load())
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      });
   }
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  SUCCEED("Threads idle-exited without error");
+  const bool allStarted = iora::test::waitFor([&]() { return started.load() == 4; });
+  const auto grownTo = pool.getTotalThreadCount();
+  release.store(true); // before any REQUIRE: ~ThreadPool joins the tasks
+  REQUIRE(allStarted);
+  REQUIRE(grownTo == 4);
+  REQUIRE(iora::test::waitFor([&]() { return pool.getTotalThreadCount() == 2; }));
 }
 
 //

@@ -17,10 +17,10 @@
 // Under the fix (immortal getData(), tracker option C) getData() returns a
 // live singleton and the sink destructor is safe.
 //
-// THE ASSERTION IS A CLEAN PROCESS EXIT. There is no in-test REQUIRE that can
-// observe the bug: the sink's destructor runs during static destruction, AFTER
-// Catch2's main() returns. The probe therefore asserts nothing at run time beyond
-// "we logged"; the real gate is that the process exits 0 within the ctest TIMEOUT.
+// THE ASSERTION IS A CLEAN PROCESS EXIT. The sink's destructor runs during static
+// destruction, AFTER Catch2's main() returns, so no REQUIRE can observe it. The
+// destructor itself checks that the logger still delivers a record to a handler, and
+// ends the process with code 1 if it does not.
 //
 // NON-VACUITY (H-1): a "clean exit under a timeout + ASan" check passes under BOTH
 // the fixed and the buggy build, because ASan does NOT poison a function-local
@@ -39,6 +39,10 @@
 
 #include <iora/core/logger.hpp>
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
 using iora::core::Logger;
 
 namespace
@@ -47,11 +51,26 @@ namespace
 // DELIBERATELY does not touch the logger in its constructor, so LoggerData's
 // construction completes AFTER this object's — making LoggerData the first to be
 // destroyed. The destructor runs the documented teardown (clearExternalHandler),
-// re-entering getData() during static destruction: the exact scenario-2 path.
+// re-entering getData() during static destruction: the exact scenario-2 path. Then it
+// uses the logger once more: a live singleton delivers the record.
 struct StaticSink
 {
   StaticSink() = default; // MUST NOT log / touch the logger here (see above)
-  ~StaticSink() { Logger::clearExternalHandler(); }
+  ~StaticSink()
+  {
+    Logger::clearExternalHandler();
+    int delivered = 0;
+    Logger::setExternalHandler(
+      [&delivered](Logger::Level, const std::string &, const std::string &) { ++delivered; });
+    Logger::info("from a static destructor");
+    Logger::clearExternalHandler();
+    if (delivered != 1)
+    {
+      std::fprintf(stderr, "FAILED: the logger delivered %d of 1 records in a static destructor\n",
+                   delivered);
+      std::_Exit(1);
+    }
+  }
 };
 
 // This is the object whose destructor exercises the bug. Its storage duration is
@@ -70,27 +89,5 @@ TEST_CASE("scenario 2: static sink clears the handler in its destructor after "
     [](Logger::Level, const std::string &, const std::string &) {});
   Logger::info("touch the logger from main so LoggerData constructs after the sink");
 
-  // The real test is the clean exit during static destruction, when
-  // g_staticSink.~StaticSink() calls clearExternalHandler(). Nothing to assert at
-  // run time; SUCCEED documents intent and keeps Catch2 happy.
-  SUCCEED("logged from main; the discriminating event is static destruction");
-}
-
-// SHUTDOWN-THEN-EXIT probe (L-9): an explicit Logger::shutdown() followed by the
-// atexit reap (which runs when this executable exits) must not hang or double-flush.
-// The double-reap is safe by the existing double-shutdown hardening (case (m): gate
-// already null, inflight==0, workerRunning==false -> waitForWorkerExitLocked returns
-// immediately), but the shutdown()+atexit-reap caller pairing is new under option C.
-// The assertion is a clean exit under the ctest TIMEOUT (the atexit reap runs after
-// this returns, on top of the already-completed shutdown()).
-TEST_CASE("shutdown() then process exit: atexit reap after an explicit shutdown does "
-          "not hang or double-flush",
-          "[logger][immortal][shutdown_then_exit]")
-{
-  Logger::init(Logger::Level::Info, "", /*async=*/true);
-  Logger::setExternalHandler(
-    [](Logger::Level, const std::string &, const std::string &) {});
-  Logger::info("before explicit shutdown");
-  Logger::shutdown(); // explicit teardown; the atexit reap will run again at exit
-  SUCCEED("explicit shutdown returned; the atexit reap must also complete at exit");
+  // The real test is g_staticSink.~StaticSink() during static destruction.
 }

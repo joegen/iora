@@ -37,7 +37,6 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
 
 namespace fdreuse
@@ -122,17 +121,6 @@ inline void recordGetter(Probe &p, const Sentinel &s, const iora::network::Trans
 {
   p.sawSentinel.store(a == s.addr(), std::memory_order_relaxed);
   p.getterEmpty.store(a.host.empty() && a.port == 0, std::memory_order_relaxed);
-}
-
-/// \brief Spin (release-acquire) until \p go is set — a barrier for launching a
-/// worker as close as possible to a release point. Shared by both engines' race
-/// tests (was duplicated verbatim in each).
-inline void spinUntil(const std::atomic<bool> &go)
-{
-  while (!go.load(std::memory_order_acquire))
-  {
-    std::this_thread::yield();
-  }
 }
 
 /// \brief Build a pre-::close seam hook for the deterministic fd-reuse tests. It

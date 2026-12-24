@@ -13,11 +13,9 @@
 ///   - F-2 (handleTcpData collect-then-fire): a mid-stream framing error must NOT drop
 ///     already-collected complete messages (break-not-return, no-drop); multiple
 ///     complete messages fire in arrival order.
-///   - F-3 (stop() fires OUTSIDE all locks incl. _stateMutex): a stop()-fired failure
-///     callback that re-enters updateConfig() (which takes _stateMutex) must NOT
-///     deadlock. This probe HANGS under the pre-fix code (fire under _stateMutex) and
-///     completes after the fix; a 5 s bounded wait that elapses is a FAILURE (never
-///     raised to mask).
+///   - Not here: stop() fires its failure callbacks outside _stateMutex. See the case
+///     "A driver-thread step-7 callback re-enters stop() and is exempt" in
+///     iora_test_dns_transport_lifecycle_restructure.cpp.
 ///   - F-4b (cleanupExpiredQueries collect-AND-erase, exactly-once): a query that is
 ///     both expired and answered fires its callback at most once (concurrency stress);
 ///     a retriable expired query is preserved in the map and its retryCount advances.
@@ -146,46 +144,6 @@ TEST_CASE("dns callback-deadlock: F-2 two complete messages both fire",
 
   CHECK(firedA.load() == 1);
   CHECK(firedB.load() == 1);
-}
-
-// F-3: a stop()-fired failure callback that re-enters updateConfig() (which takes
-// _stateMutex) must not deadlock -- proving stop() fires OUTSIDE _stateMutex. HANGS under
-// the pre-fix code; a 5 s bounded wait that elapses is a FAILURE.
-TEST_CASE("dns callback-deadlock: F-3 stop() fires outside _stateMutex (no re-entrancy deadlock)",
-          "[dns][callback-deadlock]")
-{
-  auto t = makeTransport();
-  Access::setRunning(*t, true); // no real transports; drive stop()'s drain+fire path
-
-  DnsConfig reentrantCfg;
-  reentrantCfg.servers.push_back(DnsServer::fromString(SERVER_A));
-
-  std::atomic<bool> callbackRan{false};
-  Access::registerPending(*t, ID_A, SERVER_A, PORT_A,
-                          [t, reentrantCfg, &callbackRan](const DnsResult &,
-                                                          const std::exception_ptr &)
-                          {
-                            // Re-enters _stateMutex via updateConfig(): deadlocks under
-                            // the pre-fix "fire under _stateMutex" code.
-                            t->updateConfig(reentrantCfg);
-                            callbackRan.store(true);
-                          });
-
-  auto done = std::make_shared<std::promise<void>>();
-  auto fut = done->get_future();
-  std::thread th([t, done]() { t->stop(); done->set_value(); });
-
-  if (fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready)
-  {
-    th.join();
-    CHECK(callbackRan.load());
-    SUCCEED("stop() completed without deadlock");
-  }
-  else
-  {
-    th.detach(); // deadlocked (would be the pre-fix bug); leak to avoid hanging CI
-    FAIL("stop() did not complete within 5s -- F-3 callback fired under _stateMutex (deadlock)");
-  }
 }
 
 // F-4b sole-driver sweep (2026-09-24-31): the per-query timeout timer is the SOLE retry driver,

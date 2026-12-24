@@ -59,6 +59,16 @@ std::string readAllFilesIn(const std::string &dir)
   }
   return out;
 }
+
+int countOf(const std::string &text, const std::string &what)
+{
+  int count = 0;
+  for (auto pos = text.find(what); pos != std::string::npos; pos = text.find(what, pos + 1))
+  {
+    ++count;
+  }
+  return count;
+}
 } // namespace
 
 TEST_CASE("exit-observability: a record enqueued AFTER shutdown() (no worker) "
@@ -127,4 +137,42 @@ TEST_CASE("exit-observability: async + external handler installed exits cleanly 
   REQUIRE(waitpid(pid, &status, 0) == pid);
   REQUIRE(WIFEXITED(status));
   CHECK(WEXITSTATUS(status) == 0);
+}
+
+// SHUTDOWN-THEN-EXIT probe (L-9): an explicit Logger::shutdown() followed by the
+// atexit reap must not hang or double-flush. The double-reap is safe by the existing
+// double-shutdown hardening (case (m): gate already null, inflight==0,
+// workerRunning==false -> waitForWorkerExitLocked returns immediately). One record goes
+// to the log file, one to an external handler that writes a file of its own.
+TEST_CASE("exit-observability: shutdown() then process exit delivers each record exactly once",
+          "[logger][immortal][exit_flush][shutdown_then_exit]")
+{
+  iora::test::TempDirManager tmp("iora_logger_shutdownexit_");
+  const std::string base = tmp.filePath("probe");
+  const std::string handlerFile = tmp.filePath("handler.txt");
+
+  const pid_t pid = fork();
+  REQUIRE(pid >= 0);
+
+  if (pid == 0)
+  {
+    Logger::init(Logger::Level::Info, base, /*async=*/true);
+    Logger::info("exactly-once-file");
+    Logger::flush(); // the file is closed while a handler is installed
+    Logger::setExternalHandler(
+      [handlerFile](Logger::Level, const std::string &, const std::string &message)
+      { std::ofstream(handlerFile, std::ios::app) << message << '\n'; });
+    Logger::info("exactly-once-handler");
+    Logger::shutdown(); // explicit teardown; the atexit reap runs again at exit
+    std::exit(0);
+  }
+
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+  REQUIRE(WIFEXITED(status));
+  REQUIRE(WEXITSTATUS(status) == 0);
+
+  const std::string contents = readAllFilesIn(tmp.path());
+  CHECK(countOf(contents, "exactly-once-file") == 1);
+  CHECK(countOf(contents, "exactly-once-handler") == 1);
 }

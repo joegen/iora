@@ -4,8 +4,8 @@
 // Concurrency (TSAN) tests for iora SSE/channel pub/sub.
 // Tracker: 2026-05-29-7 (htmx-support phase 6); architecture: sse_and_channels.json.
 //
-// Run under a SEPARATE -fsanitize=thread build (iora has no built-in TSAN target):
-//   cmake -S . -B build-tsan -DIORA_BUILD_WEB_TESTS=ON -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1"
+// Run under a SEPARATE ThreadSanitizer build:
+//   cmake -S . -B build-tsan -DIORA_BUILD_WEB_TESTS=ON -DIORA_ENABLE_TSAN=ON
 //   cmake --build build-tsan --target test_channels_concurrency
 //   LD_LIBRARY_PATH=build-tsan/src/core setarch "$(uname -m)" -R ./build-tsan/tests/test_channels_concurrency
 //
@@ -28,11 +28,14 @@
 #include <iora/network/sse_stream.hpp>
 #include <iora/web/channel.hpp>
 
+#include "test_helpers.hpp"
+
 using iora::network::SseManager;
 using iora::network::SseStream;
 using iora::network::SessionId;
 using iora::web::SseChannel;
 using iora::web::WsChannel;
+using iora::test::yieldUntil;
 
 namespace
 {
@@ -43,13 +46,19 @@ class ConcSseServer : public iora::network::HttpServer
 public:
   using HttpServer::HttpServer;
   std::atomic<long> writes{0};
+  std::atomic<long> heartbeats{0}; // the part of writes that SseManager's heartbeat made
   std::atomic<long> closes{0};
 
   bool sendRawForSse(SessionId sid, const std::uint8_t *data, std::size_t len) override
   {
+    const std::string bytes(reinterpret_cast<const char *>(data), len);
+    if (bytes.find("keepalive") != std::string::npos)
+    {
+      heartbeats.fetch_add(1, std::memory_order_relaxed);
+    }
     writes.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(_m);
-    _bytes[sid].append(reinterpret_cast<const char *>(data), len);
+    _bytes[sid].append(bytes);
     return true;
   }
   void closeSession(SessionId) override { closes.fetch_add(1, std::memory_order_relaxed); }
@@ -167,6 +176,7 @@ TEST_CASE("conc: WsChannel publish racing disconnect (isSessionActive flip)", "[
   }
 
   std::atomic<bool> go{false};
+  std::atomic<bool> allInactive{false};
   std::vector<std::thread> threads;
   for (int t = 0; t < 4; ++t)
   {
@@ -176,31 +186,38 @@ TEST_CASE("conc: WsChannel publish racing disconnect (isSessionActive flip)", "[
         while (!go.load())
         {
         }
-        for (int i = 0; i < 200; ++i)
+        for (int i = 0; i < 200 || !allInactive.load(); ++i)
         {
           ch.publish("<li/>");
         }
       });
   }
-  // Disconnect thread flips sessions inactive.
+  // Disconnect thread flips sessions inactive, after the first send and while the others publish.
   threads.emplace_back(
     [&]()
     {
       while (!go.load())
       {
       }
+      yieldUntil([&]() { return srv._sends.load() > 0; });
       for (SessionId i = 1; i <= 16; ++i)
       {
         srv.setActive(i, false);
         std::this_thread::sleep_for(std::chrono::microseconds(50));
       }
+      allInactive.store(true);
     });
   go.store(true);
   for (auto &th : threads)
   {
     th.join();
   }
-  REQUIRE(srv._sends.load() >= 0); // no race on the SessionId set
+  const long sends = srv._sends.load();
+  REQUIRE(sends > 0);
+  ch.subscribe(srv, 1); // not active: the next publish sends it nothing, and prunes it
+  ch.publish("<li/>");
+  REQUIRE(srv._sends.load() == sends);
+  REQUIRE(ch.subscriberCount() == 0);
 }
 
 TEST_CASE("conc: SseManager heartbeat racing publish + disconnect removal", "[tsan][manager]")
@@ -221,6 +238,7 @@ TEST_CASE("conc: SseManager heartbeat racing publish + disconnect removal", "[ts
   }
 
   std::atomic<bool> go{false};
+  std::atomic<bool> allClosed{false};
   std::vector<std::thread> threads;
   threads.emplace_back(
     [&]()
@@ -228,7 +246,7 @@ TEST_CASE("conc: SseManager heartbeat racing publish + disconnect removal", "[ts
       while (!go.load())
       {
       }
-      for (int i = 0; i < 300; ++i)
+      for (int i = 0; i < 300 || !allClosed.load(); ++i)
       {
         ch.publish("e", "frag");
       }
@@ -239,21 +257,25 @@ TEST_CASE("conc: SseManager heartbeat racing publish + disconnect removal", "[ts
       while (!go.load())
       {
       }
+      yieldUntil([&]() { return srv.heartbeats.load() > 0; });
       for (auto &s : streams)
       {
         s->markClosed(); // disconnect-driven close racing the heartbeat
         std::this_thread::sleep_for(std::chrono::microseconds(100));
       }
+      allClosed.store(true);
     });
   go.store(true);
   for (auto &th : threads)
   {
     th.join();
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(10)); // let a few ticks run
+  const bool pruned = yieldUntil([&]() { return mgr.streamCount() == 0; }); // only a tick prunes
   mgr.shutdown();
   timer.stop();
-  REQUIRE(true); // TSAN clean: copy-then-iterate, no lock held during write
+  REQUIRE(srv.heartbeats.load() > 0);
+  REQUIRE(pruned);
+  REQUIRE(srv.closes.load() == 0); // the streams were closed already: a tick only forgets them
 }
 
 TEST_CASE("conc: disconnect observer racing publish is UAF-free", "[tsan][sse][uaf]")
@@ -261,14 +283,19 @@ TEST_CASE("conc: disconnect observer racing publish is UAF-free", "[tsan][sse][u
   ConcSseServer srv;
   SseChannel ch("c");
   std::vector<std::shared_ptr<SseStream>> streams;
+  std::vector<std::weak_ptr<SseStream>> watched;
   for (SessionId i = 1; i <= 8; ++i)
   {
-    auto s = std::make_shared<SseStream>(srv, i);
+    // Not make_shared: the weak_ptr in watched would keep the memory of the stream, and
+    // AddressSanitizer could not see a use after free.
+    std::shared_ptr<SseStream> s = std::make_unique<SseStream>(srv, i);
     streams.push_back(s);
+    watched.push_back(s);
     ch.subscribe(s);
   }
 
   std::atomic<bool> go{false};
+  std::atomic<bool> allClosed{false};
   std::vector<std::thread> threads;
   threads.emplace_back(
     [&]()
@@ -276,7 +303,7 @@ TEST_CASE("conc: disconnect observer racing publish is UAF-free", "[tsan][sse][u
       while (!go.load())
       {
       }
-      for (int i = 0; i < 500; ++i)
+      for (int i = 0; i < 500 || !allClosed.load(); ++i)
       {
         ch.publish("e", "frag"); // channel co-owns the streams -> no UAF
       }
@@ -287,17 +314,27 @@ TEST_CASE("conc: disconnect observer racing publish is UAF-free", "[tsan][sse][u
       while (!go.load())
       {
       }
+      yieldUntil([&]() { return srv.writes.load() > 0; });
       for (auto &s : streams)
       {
         s->markClosed();
+        s.reset(); // from here only the channel keeps the stream alive
+        std::this_thread::yield();
       }
+      allClosed.store(true);
     });
   go.store(true);
   for (auto &th : threads)
   {
     th.join();
   }
-  REQUIRE(true);
+  REQUIRE(srv.writes.load() > 0);
+  ch.publish("e", "frag"); // prunes the closed streams
+  REQUIRE(ch.subscriberCount() == 0);
+  for (const auto &w : watched)
+  {
+    REQUIRE(w.expired());
+  }
 }
 
 TEST_CASE("conc: onClose registration racing close fires EXACTLY once", "[tsan][close][rd22]")

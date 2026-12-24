@@ -46,21 +46,11 @@ TEST_CASE("Plugin dependency system tests")
   auto basePluginPath = iora::util::getExecutableDir() + "/plugins/baseplugin.so";
   auto dependentPluginPath = iora::util::getExecutableDir() + "/plugins/dependentplugin.so";
   auto chainedPluginPath = iora::util::getExecutableDir() + "/plugins/chainedplugin.so";
-  auto cyclePluginAPath = iora::util::getExecutableDir() + "/plugins/cycleplugina.so";
-  auto cyclePluginBPath = iora::util::getExecutableDir() + "/plugins/cyclepluginb.so";
-  auto indirectCycleAPath = iora::util::getExecutableDir() + "/plugins/indirectcyclea.so";
-  auto indirectCycleBPath = iora::util::getExecutableDir() + "/plugins/indirectcycleb.so";
-  auto indirectCycleCPath = iora::util::getExecutableDir() + "/plugins/indirectcyclec.so";
 
   // Verify plugin files exist
   REQUIRE(std::filesystem::exists(basePluginPath));
   REQUIRE(std::filesystem::exists(dependentPluginPath));
   REQUIRE(std::filesystem::exists(chainedPluginPath));
-  REQUIRE(std::filesystem::exists(cyclePluginAPath));
-  REQUIRE(std::filesystem::exists(cyclePluginBPath));
-  REQUIRE(std::filesystem::exists(indirectCycleAPath));
-  REQUIRE(std::filesystem::exists(indirectCycleBPath));
-  REQUIRE(std::filesystem::exists(indirectCycleCPath));
 
   SECTION("Basic dependency loading - correct order")
   {
@@ -334,79 +324,6 @@ TEST_CASE("Plugin dependency system tests")
     // Should have some successes and possibly some errors (due to timing)
     REQUIRE(successCount.load() > 0);
     REQUIRE((successCount.load() + errorCount.load()) > 0);
-  }
-
-  // NOTE: The following cycle detection tests are disabled because they require
-  // examining plugin dependencies without loading plugins, which is beyond the scope
-  // of the current core functionality. The main plugin dependency system works correctly
-  // for loaded plugins and proper dependency chains.
-
-  /*
-  SECTION("Direct cyclical dependency detection")
-  {
-    // Clean up any modules from previous section first
-    globalSvc->unloadAllModules();
-    // Use the global service instance
-    iora::IoraService& svc = *globalSvc;
-    // CyclePluginA requires CyclePluginB which isn't loaded, so it should fail
-    REQUIRE(!svc.loadSingleModule(cyclePluginAPath));
-
-    // CyclePluginB also requires CyclePluginA which isn't loaded, so it should also fail
-    REQUIRE(!svc.loadSingleModule(cyclePluginBPath));
-
-  }
-
-  SECTION("Direct cyclical dependency - reverse order")
-  {
-    // Clean up any modules from previous section first
-    globalSvc->unloadAllModules();
-    // Use the global service instance
-    iora::IoraService& svc = *globalSvc;
-
-    // CyclePluginB requires CyclePluginA which isn't loaded, so it should fail
-    REQUIRE(!svc.loadSingleModule(cyclePluginBPath));
-
-    // CyclePluginA also requires CyclePluginB which isn't loaded, so it should also fail
-    REQUIRE(!svc.loadSingleModule(cyclePluginAPath));
-
-  }
-
-  SECTION("Indirect cyclical dependency detection (A→B→C→A)")
-  {
-    // Clean up any modules from previous section first
-    globalSvc->unloadAllModules();
-    // Use the global service instance
-    iora::IoraService& svc = *globalSvc;
-    // Load plugins in sequence to create an indirect cycle
-    // IndirectCycleA requires IndirectCycleB which isn't loaded, so it should fail
-    REQUIRE(!svc.loadSingleModule(indirectCycleAPath));
-
-    // IndirectCycleB requires IndirectCycleC which isn't loaded, so it should fail
-    REQUIRE(!svc.loadSingleModule(indirectCycleBPath));
-
-    // IndirectCycleC requires IndirectCycleA which isn't loaded, so it should also fail
-    REQUIRE(!svc.loadSingleModule(indirectCycleCPath));
-
-  }
-  */
-
-  SECTION("Self-dependency prevention")
-  {
-    // Clean up any modules from previous section first
-    globalSvc->unloadAllModules();
-    // Use the global service instance
-    iora::IoraService &svc = *globalSvc;
-    // Test case where a plugin tries to depend on itself
-    // Note: We don't have a plugin that does this currently,
-    // but the cycle detection should catch this edge case
-    // This test verifies the algorithm handles this case correctly
-
-    // For this test, we'll load a plugin and then manually test the cycle detection
-    REQUIRE(svc.loadSingleModule(basePluginPath));
-
-    // The cycle detection should work for any theoretical self-dependency
-    // This is tested implicitly by the algorithm design
-    REQUIRE(true); // Placeholder - actual self-dependency would be caught in plugin onLoad()
   }
 
   // Cleanup

@@ -369,24 +369,23 @@ TEST_CASE("addLoopbackListeners binds BOTH loopback families (dual-bind regressi
 TEST_CASE("named-host connect lands on the ::1 listener when ::1 resolves first (host-conditional)",
           "[tcp][resolve][dualbind]")
 {
-  // Host-CONDITIONAL guard (tracker 2026-09-25-15, M-A): gate on the EXACT precondition
-  // — localhost resolving ::1-FIRST — using firstResolvedFamily (NOT ipv6OnlyNameAvailable,
-  // which is false for dual-family localhost and would skip on every host). The dual-bound
+  // Host-CONDITIONAL guard (tracker 2026-09-25-15, M-A): it needs a name that resolves to
+  // ::1 FIRST. "localhost" does on some hosts, another name on others. The dual-bound
   // listener accepts on BOTH families, so echo ALONE does not prove ::1 was used (review
-  // H1); assert the RECORDED peer host is ::1. Elsewhere the case skips honestly.
-  if (testnet::firstResolvedFamily("localhost", SOCK_STREAM) != AF_INET6)
+  // H1); assert the RECORDED peer host is ::1.
+  const std::string name = testnet::findIpv6FirstName(SOCK_STREAM);
+  if (name.empty())
   {
-    WARN("localhost does not resolve ::1-first on this host; skipping ::1-first assertion");
-    SUCCEED();
+    WARN("NOT RUN: no name in /etc/hosts resolves to ::1 first");
     return;
   }
   TcpFixture f;
   REQUIRE(f.tx.start().isOk());
   bool v6Bound = false;
   auto port = testnet::addLoopbackListeners(f.tx, SOCK_STREAM, TlsMode::None, &v6Bound);
-  REQUIRE(v6Bound); // localhost resolves ::1-first, so a ::1 listener must be up
+  REQUIRE(v6Bound); // the name resolves ::1-first, so a ::1 listener must be up
 
-  auto cr = f.tx.connect("localhost", port, TlsMode::None);
+  auto cr = f.tx.connect(name, port, TlsMode::None);
   REQUIRE(cr.isOk());
   SessionId cs = cr.value();
   REQUIRE(f.waitForCondition([&]() { return f.connectCount > 0 && f.acceptCount > 0; }, 3000ms));
@@ -967,8 +966,7 @@ TEST_CASE("TCP v6 listener rebinds a port its stopped predecessor still holds",
   auto port = testnet::probeDualLoopbackPort(SOCK_STREAM, v6Available);
   if (!v6Available)
   {
-    WARN("::1 unavailable on loopback; skipping the v6 listener rebind check");
-    SUCCEED();
+    WARN("NOT RUN: ::1 is unavailable on loopback");
     return;
   }
   checkListenerRebindsHeldPort(AF_INET6, "::1", port);

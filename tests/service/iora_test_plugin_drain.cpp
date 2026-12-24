@@ -14,6 +14,7 @@
 #include <atomic>
 #include <catch2/catch.hpp>
 #include <chrono>
+#include <dlfcn.h>
 #include <thread>
 #include <vector>
 
@@ -71,9 +72,11 @@ TEST_CASE("T1 destructor UAF: cached wrapper destructs after unload, no reload")
     auto add = svc.getExportedApiSafe<int(int, int)>("testplugin.add");
     REQUIRE((*add)(2, 3) == 5); // populate the wrapper cache
     REQUIRE(svc.unloadSingleModule("testplugin.so")); // dlclose; clear-before-dlclose runs
+    // The library must really be gone: a library that stays mapped would hide the defect.
+    // testplugin is built with -fno-gnu-unique for this reason.
+    REQUIRE(::dlopen(testPluginPath().c_str(), RTLD_NOW | RTLD_NOLOAD) == nullptr);
     // `add` destructs here, after unload and WITHOUT reload. Must not fault.
   }
-  SUCCEED("SafeApiFunction destructed cleanly after its module was unloaded");
 }
 
 // T2 — Concurrent call-during-unload/reload. Multiple threads call a SafeApiFunction
@@ -145,6 +148,8 @@ TEST_CASE("T4 unloadAllModules concurrent with single unload/reload is safe")
   REQUIRE(svc.loadSingleModule(testPluginPath()));
 
   std::atomic<bool> stop{false};
+  std::atomic<int> reloads{0};
+  std::atomic<int> loads{0};
   std::vector<std::thread> workers;
   for (int t = 0; t < 4; ++t)
   {
@@ -157,14 +162,21 @@ TEST_CASE("T4 unloadAllModules concurrent with single unload/reload is safe")
           // "not loaded" / concurrent claim) — the point is no crash/UAF/deadlock.
           try
           {
-            svc.reloadModule("testplugin.so");
+            if (svc.reloadModule("testplugin.so"))
+            {
+              // Relaxed: an ordering between the workers could hide a race from ThreadSanitizer.
+              reloads.fetch_add(1, std::memory_order_relaxed);
+            }
           }
           catch (const std::runtime_error &)
           {
           }
           try
           {
-            svc.loadSingleModule(testPluginPath());
+            if (svc.loadSingleModule(testPluginPath()))
+            {
+              loads.fetch_add(1, std::memory_order_relaxed);
+            }
           }
           catch (const std::runtime_error &)
           {
@@ -173,7 +185,14 @@ TEST_CASE("T4 unloadAllModules concurrent with single unload/reload is safe")
       });
   }
 
-  for (int i = 0; i < 20; ++i)
+  // At least 20 rounds, and until the workers really loaded and reloaded (at most 10 s).
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto bothHappened = [&]
+  {
+    return reloads.load(std::memory_order_relaxed) > 0 &&
+           loads.load(std::memory_order_relaxed) > 0;
+  };
+  for (int i = 0; i < 20 || (!bothHappened() && std::chrono::steady_clock::now() < deadline); ++i)
   {
     svc.unloadAllModules();
     try
@@ -191,7 +210,12 @@ TEST_CASE("T4 unloadAllModules concurrent with single unload/reload is safe")
   {
     w.join();
   }
-  SUCCEED("no crash/UAF/deadlock under concurrent unloadAllModules + reload/load");
+  CHECK(reloads.load() > 0);
+  CHECK(loads.load() > 0);
+  // No round may leave the module claimed: it can still be unloaded, loaded and called.
+  REQUIRE(svc.unloadAllModules());
+  REQUIRE(svc.loadSingleModule(testPluginPath()));
+  REQUIRE(svc.callExportedApi<int, int, int>("testplugin.add", 2, 3) == 5);
 }
 
 // T5 — Load-failure teardown (C1). A plugin whose onLoad exportApi's then throws

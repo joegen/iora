@@ -2,6 +2,8 @@
 // A plugin that depends on BasePlugin and demonstrates dependency handling
 #include "iora/iora.hpp"
 
+#include <atomic>
+
 class DependentPlugin : public iora::IoraService::Plugin
 {
 public:
@@ -72,9 +74,10 @@ public:
 
 private:
   iora::IoraService *_service;
-  bool _basePluginAvailable;
-  int _loadNotifications;
-  int _unloadNotifications;
+  // The exports run on any thread, also while the loader reports a load or an unload.
+  std::atomic<bool> _basePluginAvailable;
+  std::atomic<int> _loadNotifications;
+  std::atomic<int> _unloadNotifications;
 };
 
 IORA_DECLARE_PLUGIN(DependentPlugin)

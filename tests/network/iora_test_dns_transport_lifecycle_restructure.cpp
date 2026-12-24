@@ -260,7 +260,8 @@ TEST_CASE("dns lifecycle: A IO-arm cross-thread re-entrant stop() is exempt (isO
 }
 
 // Driver arm: the teardown driver re-enters its OWN stop() from a failure callback fired at
-// step 7 (before Stopped is published). It must be exempt via _stoppingThreadId. This is the
+// step 7 (before Stopped is published). It must be exempt via _stoppingThreadId, and stop() must
+// fire it outside _stateMutex, because the inner stop() locks that mutex first. This is the
 // one A-arm that is SAME-thread re-entry (no separate worker to coordinate), so it uses the
 // shared completesWithin() helper directly; the cleanup/timer/IO arms cannot — they need the
 // concurrent test-thread spin+gate handshake that completesWithin's run-to-completion precludes.
@@ -275,6 +276,7 @@ TEST_CASE("dns lifecycle: A driver-thread step-7 callback re-enters stop() and i
                       [t, &reentered](const DnsResult &, const std::exception_ptr &)
                       {
                         t->stop();             // driver re-enters its own stop() at step 7
+                        t->updateConfig(makeCfg()); // must be callable from here too
                         reentered.store(true);
                       },
                       0, std::chrono::milliseconds(5000), std::chrono::milliseconds(0));
@@ -284,7 +286,7 @@ TEST_CASE("dns lifecycle: A driver-thread step-7 callback re-enters stop() and i
   const bool ok = completesWithin(std::chrono::seconds(5), [t]() { t->stop(); });
   if (!ok)
   {
-    FAIL("driver step-7 re-entrant stop() parked -- _stoppingThreadId exemption failed");
+    FAIL("driver step-7 re-entrant stop() hung -- not exempt, or fired under _stateMutex");
   }
   CHECK(reentered.load());
   CHECK(LA::isStopped(*t));

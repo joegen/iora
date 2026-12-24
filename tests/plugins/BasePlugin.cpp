@@ -2,6 +2,8 @@
 // A base plugin that provides basic services other plugins can depend on
 #include "iora/iora.hpp"
 
+#include <atomic>
+
 class BasePlugin : public iora::IoraService::Plugin
 {
 public:
@@ -28,7 +30,7 @@ public:
   }
 
 private:
-  int _counter;
+  std::atomic<int> _counter; // the exports run on any thread
 };
 
 IORA_DECLARE_PLUGIN(BasePlugin)

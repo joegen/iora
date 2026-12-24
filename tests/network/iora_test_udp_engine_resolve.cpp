@@ -264,22 +264,22 @@ TEST_CASE("UDP named-host via-listener with a bogus listener id fires onClose(Co
 TEST_CASE("UDP named-host via-listener AF mismatch fires onClose(Config)",
           "[udp][via][resolve][isolated]")
 {
-  if (!testnet::ipv6OnlyNameAvailable("ip6-localhost", SOCK_DGRAM))
+  const std::string name = testnet::findIpv6OnlyName(SOCK_DGRAM);
+  if (name.empty())
   {
-    WARN("ip6-localhost is not IPv6-only-resolvable on this host; skipping AF-mismatch case");
-    SUCCEED();
+    WARN("NOT RUN: no name in /etc/hosts resolves to IPv6 only");
     return;
   }
   ResolveFixture f{5000ms};
   REQUIRE(f.tx->start().isOk());
   auto port1 = testnet::getFreePortUDP();
 
-  // IPv4 listener; resolve an IPv6-only name (ip6-localhost -> ::1 via /etc/hosts).
+  // IPv4 listener; resolve an IPv6-only name (-> ::1 via /etc/hosts).
   auto lr = f.tx->addListener("127.0.0.1", port1, TlsMode::None);
   REQUIRE(lr.isOk());
   ListenerId lid = lr.value();
 
-  auto cs = f.tx->connectViaListener(lid, "ip6-localhost", testnet::getFreePortUDP());
+  auto cs = f.tx->connectViaListener(lid, name, testnet::getFreePortUDP());
   REQUIRE(cs.isOk());
 
   REQUIRE(f.waitFor([&] { return f.closeCount >= 1; }, 3000ms));

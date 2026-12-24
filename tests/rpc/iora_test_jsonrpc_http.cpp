@@ -722,17 +722,4 @@ TEST_CASE("handle(): B ships no CORS — no Access-Control-* header on any respo
     JsonRpcHttpEndpoint::handle(server, makeRequest(kEchoCall, std::string{"text/plain"}), res, options);
     assertNoCors(res);
   }
-
-  SECTION("Constructing an endpoint registers no OPTIONS handler (no CORS preflight)")
-  {
-    // JsonRpcHttpOptions has no allowedOrigins field, and the endpoint registers
-    // only onPost — there is no OPTIONS registration to observe. This compile-level
-    // guarantee is locked in by the type: assert the option struct has no CORS field
-    // by confirming a default-constructed options object is all we ever pass.
-    iora::network::HttpServer http;
-    JsonRpcHttpOptions opts; // no allowedOrigins to set
-    JsonRpcHttpEndpoint endpoint(server, http, opts);
-    (void)endpoint;
-    SUCCEED("Endpoint constructed with no CORS option and no OPTIONS registration");
-  }
 }

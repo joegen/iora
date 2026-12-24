@@ -5,13 +5,13 @@
 //
 // Hazard A (this file): the _eventFd data race (enqueue ::write vs shutdownDrain
 // ::close, serialized under _qmx) and the post-teardown enqueue semantics,
-// including the addListener check-then-enqueue promise TOCTOU (DD-5). Driven
-// DETERMINISTICALLY (barrier-landed enqueues in the stop()/join window) plus a
-// deterministic post-stop case, so the suite is a real regression guard.
+// including the addListener check-then-enqueue promise TOCTOU (DD-5). In the storms
+// every worker goes on until its call is refused, so the calls always meet the
+// teardown. The two moments that are too short for a storm are forced with an
+// AllocationStop (engine_teardown_storm.hpp).
 //
 // Threading discipline: NO Catch2 macro runs on a worker/I/O thread. Worker
-// threads record into atomics / return values via futures; the main test thread
-// asserts after joining.
+// threads record into atomics; the main test thread asserts after joining.
 //
 // RUNNING UNDER SANITIZERS:
 //   TSan:  setarch -R ./iora_test_udp_engine_teardown_race   (0 warnings — verified)
@@ -31,6 +31,7 @@
 #define CATCH_CONFIG_MAIN
 #include <catch2/catch.hpp>
 #include "iora/network/detail/udp_engine.hpp"
+#include "engine_teardown_storm.hpp"
 #include "iora_test_fd_reuse_probe.hpp"
 #include "iora_test_net_utils.hpp"
 #include "test_helpers.hpp"
@@ -38,24 +39,15 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cstring>
-#include <future>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
-#include <vector>
 
-using namespace std::chrono_literals;
 using UdpEngine = iora::network::UdpEngine;
 using TransportConfig = iora::network::TransportConfig;
 using TlsMode = iora::network::TlsMode;
 using SessionId = iora::network::SessionId;
 using ListenerId = iora::network::ListenerId;
-
-namespace
-{
-using fdreuse::spinUntil; // shared release-barrier spin (see iora_test_fd_reuse_probe.hpp)
-} // namespace
 
 // Hazard A: enqueue()'s _eventFd wakeup-write must be serialized with
 // shutdownDrain()'s _eventFd close, and post-teardown enqueue must be rejected
@@ -64,48 +56,7 @@ using fdreuse::spinUntil; // shared release-barrier spin (see iora_test_fd_reuse
 TEST_CASE("UdpEngine stop() concurrent with enqueue storm tears down cleanly",
           "[udp][teardown][race]")
 {
-  constexpr int kIters = 40;
-  constexpr int kWorkers = 4;
-  constexpr int kPerWorker = 200;
-
-  for (int iter = 0; iter < kIters; ++iter)
-  {
-    TransportConfig cfg{};
-    UdpEngine tx{cfg};
-    REQUIRE(tx.start().isOk());
-
-    std::atomic<bool> go{false};
-    std::vector<std::thread> workers;
-    workers.reserve(kWorkers);
-    for (int w = 0; w < kWorkers; ++w)
-    {
-      workers.emplace_back(
-        [&]
-        {
-          spinUntil(go);
-          const char buf[4] = {'p', 'i', 'n', 'g'};
-          for (int i = 0; i < kPerWorker; ++i)
-          {
-            (void)tx.send(static_cast<SessionId>(1000 + i), buf, sizeof(buf));
-            (void)tx.close(static_cast<SessionId>(1000 + i));
-          }
-        });
-    }
-
-    go.store(true, std::memory_order_release);
-    std::this_thread::sleep_for(1ms);
-    tx.stop();
-    for (auto &t : workers)
-    {
-      t.join();
-    }
-
-    // After teardown the command queue is closed: a further enqueue must be
-    // safely REJECTED (returns false, no ::write(-1), no crash) — DD-2/DD-5.
-    const char buf[2] = {'x', 'y'};
-    REQUIRE_FALSE(tx.send(static_cast<SessionId>(42), buf, sizeof(buf)));
-  }
-  SUCCEED("stop()-vs-enqueue storm completed without crash across all iterations");
+  engine_storm::stopDuringEnqueueStorm<UdpEngine>();
 }
 
 // Hazard A / DD-5: addListener's synchronous branch check-then-enqueues a
@@ -115,40 +66,20 @@ TEST_CASE("UdpEngine stop() concurrent with enqueue storm tears down cleanly",
 // Race it against stop() many times and assert the call ALWAYS RETURNS.
 TEST_CASE("UdpEngine addListener racing stop never deadlocks", "[udp][teardown][race]")
 {
-  constexpr int kIters = 40;
-  for (int iter = 0; iter < kIters; ++iter)
+  engine_storm::stopDuringAddListener<UdpEngine>();
+}
+
+TEST_CASE("UdpEngine addListener returns when its command meets the teardown",
+          "[udp][teardown][race]")
+{
+  SECTION("the queue is closed already")
   {
-    TransportConfig cfg{};
-    UdpEngine tx{cfg};
-    REQUIRE(tx.start().isOk());
-    const auto port = testnet::getFreePortUDP();
-
-    std::atomic<bool> go{false};
-    std::thread stopper(
-      [&]
-      {
-        spinUntil(go);
-        tx.stop();
-      });
-
-    auto fut = std::async(std::launch::async,
-      [&]
-      {
-        spinUntil(go);
-        return tx.addListener("127.0.0.1", port, TlsMode::None);
-      });
-
-    go.store(true, std::memory_order_release);
-
-    const bool returned = (fut.wait_for(10s) == std::future_status::ready);
-    stopper.join();
-    REQUIRE(returned);
-    (void)fut.get(); // ok() or err(ShuttingDown)/err(Bind) — all acceptable
+    engine_storm::addListenerQueuesDuringTeardown<UdpEngine>(false);
   }
-  // NOTE: this case races probabilistically; the DETERMINISTIC closed-queue
-  // addListener reject (err after a fully-completed stop) is asserted in the
-  // "value-returning ops surface error after stop" case below.
-  SUCCEED("addListener never deadlocked across stop races");
+  SECTION("the teardown has looked at the queue for the last time, and closes it next")
+  {
+    engine_storm::addListenerQueuesDuringTeardown<UdpEngine>(true);
+  }
 }
 
 // Restart must reopen the command queue: shutdownDrain sets _qClosed=true, and
@@ -421,17 +352,24 @@ TEST_CASE("UdpEngine send() racing closeNow() on a live session (closed atomic)"
           "[udp][teardown][race]")
 {
   constexpr int kIters = 30;
-  constexpr int kSenders = 3;
   for (int iter = 0; iter < kIters; ++iter)
   {
-    UdpEngine tx{TransportConfig{}};
     std::atomic<bool> connected{false};
     std::atomic<SessionId> connSid{0};
+    std::atomic<int> closes{0};
+    UdpEngine tx{TransportConfig{}};
     Callbacks cbs{};
     cbs.onConnect = [&](SessionId sid, const TransportAddress &)
     {
       connSid.store(sid);
       connected.store(true);
+    };
+    cbs.onClose = [&](SessionId sid, const iora::network::TransportErrorInfo &)
+    {
+      if (sid == connSid.load())
+      {
+        closes.fetch_add(1);
+      }
     };
     tx.setCallbacks(std::move(cbs));
 
@@ -443,32 +381,10 @@ TEST_CASE("UdpEngine send() racing closeNow() on a live session (closed atomic)"
     REQUIRE(waitFor([&] { return connected.load(); }));
     const SessionId sid = connSid.load();
 
-    std::atomic<bool> go{false};
-    std::vector<std::thread> senders;
-    senders.reserve(kSenders);
-    for (int s = 0; s < kSenders; ++s)
-    {
-      senders.emplace_back(
-        [&]
-        {
-          spinUntil(go);
-          const char buf[4] = {'p', 'i', 'n', 'g'};
-          for (int j = 0; j < 400; ++j)
-          {
-            (void)tx.send(sid, buf, sizeof(buf)); // sessionSendable() reads closed
-          }
-        });
-    }
-    go.store(true, std::memory_order_release);
-    std::this_thread::sleep_for(1ms); // let the senders read closed first
-    (void)tx.close(sid);              // closeNow() on the I/O thread writes closed
-    for (auto &t : senders)
-    {
-      t.join();
-    }
+    engine_storm::closeDuringSendStorm(tx, sid);
     tx.stop();
+    REQUIRE(closes.load() == 1); // one onClose for the session, with every sender still sending
   }
-  SUCCEED("send() vs closeNow() closed-race storm completed without crash");
 }
 
 // Regression (tracker 2026-09-15-3, round-3 cpp17 MEDIUM): symmetric to the TCP

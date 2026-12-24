@@ -558,7 +558,7 @@ TEST_CASE("TW: DrainStats returned from drain", "[timing_wheel][drain]")
   TimingWheel tw(2000ms, 16, 2);
   tw.start();
 
-  tw.schedule(5ms, []() {});
+  tw.schedule(5ms, []() { std::this_thread::sleep_for(20ms); });
   tw.schedule(5ms, []() {});
   tw.schedule(5ms, []() {});
 
@@ -569,7 +569,7 @@ TEST_CASE("TW: DrainStats returned from drain", "[timing_wheel][drain]")
   REQUIRE(stats.fired == 3);
   REQUIRE(stats.remaining == 0);
   REQUIRE(stats.cancelled == 0);
-  REQUIRE(stats.elapsed.count() >= 0);
+  REQUIRE(stats.elapsed >= 20ms); // the drain ran the callback that takes 20 ms
 }
 
 TEST_CASE("TW: drain cancels future timers without firing", "[timing_wheel][drain]")
