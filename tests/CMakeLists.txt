@@ -436,8 +436,10 @@ endif()
 
 # task-6.5 (C1): the inherited pool concurrency suite, ported from
 # src/modules/connectors/jsonrpc_client/tests/. Its LatchedHttpServer /
-# RawCaptureServer fixtures take OS-assigned ports. The default registration runs
-# the GREEN tag set; the four CR repros run as their own focused regression guards.
+# RawCaptureServer fixtures take OS-assigned ports. The four CR repros run as their own
+# focused regression guards. The default registration runs everything else: it names what
+# it leaves out, so a new case is always run ("~[.]" leaves out hidden cases). With NoTests an
+# entry that matches no case is red; without it Catch2 exits 0.
 # Created here (before the IORA_SANITIZED_TEST_TARGETS loop, to which it is added)
 # because the tag-filtered default + per-repro registrations cannot be expressed
 # by the flat RPC_TESTS create_individual_test path.
@@ -449,24 +451,24 @@ if(IORA_BUILD_RPC_TESTS AND
         ${CMAKE_CURRENT_SOURCE_DIR}) # iora_test_net_utils.hpp lives in tests/
     add_test(NAME rpc::iora_test_jsonrpc_client_pool
         COMMAND iora_test_jsonrpc_client_pool
-        "[scaffold],[seam],[fixture],[phase4],[phase3],[phase5],[phase6],[phase7],[connecttimeout]")
+        "~[.]~[cr1]~[cr2]~[cr3]~[cr4]" -w NoTests)
     set_tests_properties(rpc::iora_test_jsonrpc_client_pool PROPERTIES
         TIMEOUT 180)
     # Per-repro standalone guards (CR-1..CR-4), each filtered to one Catch2 tag.
     add_test(NAME rpc::jsonrpc_client_pool_cr1_identity
-        COMMAND iora_test_jsonrpc_client_pool "[cr1]")
+        COMMAND iora_test_jsonrpc_client_pool "[cr1]" -w NoTests)
     set_tests_properties(rpc::jsonrpc_client_pool_cr1_identity PROPERTIES
         TIMEOUT 60)
     add_test(NAME rpc::jsonrpc_client_pool_cr2_freed_pool
-        COMMAND iora_test_jsonrpc_client_pool "[cr2]")
+        COMMAND iora_test_jsonrpc_client_pool "[cr2]" -w NoTests)
     set_tests_properties(rpc::jsonrpc_client_pool_cr2_freed_pool PROPERTIES
         TIMEOUT 60)
     add_test(NAME rpc::jsonrpc_client_pool_cr3_deadlock
-        COMMAND iora_test_jsonrpc_client_pool "[cr3]")
+        COMMAND iora_test_jsonrpc_client_pool "[cr3]" -w NoTests)
     set_tests_properties(rpc::jsonrpc_client_pool_cr3_deadlock PROPERTIES
         TIMEOUT 60)
     add_test(NAME rpc::jsonrpc_client_pool_cr4_quiesce_waits
-        COMMAND iora_test_jsonrpc_client_pool "[cr4]")
+        COMMAND iora_test_jsonrpc_client_pool "[cr4]" -w NoTests)
     set_tests_properties(rpc::jsonrpc_client_pool_cr4_quiesce_waits PROPERTIES
         TIMEOUT 60)
 endif()
