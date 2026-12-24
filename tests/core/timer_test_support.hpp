@@ -32,6 +32,10 @@ T medianOf(std::vector<T> values)
   return values[values.size() / 2];
 }
 
+/// \brief How often a time is measured. The runs come one after the other, so one
+/// stall of the host changes one value only.
+constexpr int MEASURED_RUNS = 11;
+
 /// \brief Times written on a timer thread and read on the test thread.
 class FireTimes
 {
@@ -94,8 +98,7 @@ public:
     return _fired.size() >= _deadlines.size();
   }
 
-  /// \param slack how far the order may differ from the deadlines by design.
-  void check(std::chrono::milliseconds slack) const
+  void check() const
   {
     std::lock_guard<std::mutex> lock(_mutex);
     REQUIRE(_fired.size() == _deadlines.size());
@@ -105,7 +108,7 @@ public:
       {
         INFO("timer " << _fired[i] << " fired before timer " << _fired[j]);
         REQUIRE(_fired[i] != _fired[j]);
-        CHECK(toMs(_deadlines[_fired[i]].earliest - _deadlines[_fired[j]].latest) <= toMs(slack));
+        CHECK(toMs(_deadlines[_fired[i]].earliest - _deadlines[_fired[j]].latest) <= 0.0);
       }
     }
   }

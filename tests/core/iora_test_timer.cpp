@@ -7,6 +7,7 @@
 using namespace iora::core;
 using namespace std::chrono_literals;
 using iora::test::FireTimes;
+using iora::test::MEASURED_RUNS;
 using iora::test::medianOf;
 using iora::test::toMs;
 using iora::test::waitFor;
@@ -37,9 +38,6 @@ void checkNotEarly(const FireTimes &fires, SteadyClock::time_point start,
   }
 }
 
-// One run after the other, so that one stall of the host changes one value only.
-constexpr int MEDIAN_RUNS = 11;
-
 /// Median time in ms from the due time of a timer to its firing.
 /// `fire(service, fires)` schedules one timer that records into `fires`, waits
 /// until it has fired and returns its due time.
@@ -47,7 +45,7 @@ template <typename Fire>
 double medianLatenessMs(Fire fire)
 {
   std::vector<double> lateness;
-  for (int i = 0; i < MEDIAN_RUNS; ++i)
+  for (int i = 0; i < MEASURED_RUNS; ++i)
   {
     FireTimes fires;
     TimerService service;
@@ -57,14 +55,15 @@ double medianLatenessMs(Fire fire)
   return medianOf(lateness);
 }
 
-/// Median time in ms that drain() needs after its start, or after the due time
-/// of the last timer when that is later. `prepare(service, fires)` schedules the
-/// timers and returns that due time.
+/// Median time in ms that drain() needs after its start, or after the time that
+/// `prepare(service, fires)` returns when that is later. `prepare` schedules the
+/// timers and returns the due time of the last timer that drain() must wait for,
+/// or the current time when there is none.
 template <typename Prepare>
 double medianDrainLatencyMs(Prepare prepare)
 {
   std::vector<double> latencies;
-  for (int i = 0; i < MEDIAN_RUNS; ++i)
+  for (int i = 0; i < MEASURED_RUNS; ++i)
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
     FireTimes fires;
@@ -156,7 +155,7 @@ TEST_CASE("TimerService basic functionality", "[enhanced_timer][basic]")
     order.schedule(25ms, schedule);
 
     REQUIRE(waitFor([&]() { return order.allFired(); }));
-    order.check(0ms);
+    order.check();
   }
 }
 
@@ -167,6 +166,8 @@ TEST_CASE("Timers fire on time", "[enhanced_timer][lateness]")
     const auto lateness = medianLatenessMs(
       [](TimerService &service, FireTimes &fires)
       {
+        // The measured timer is armed after a callback has run
+        REQUIRE(service.scheduleAfter(10ms, []() {}) != 0);
         REQUIRE(service.scheduleAfter(25ms, [&fires]() { fires.record(); }) != 0);
         const auto due = SteadyClock::now() + 25ms;
         REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
@@ -537,7 +538,7 @@ TEST_CASE("TimerServicePool functionality", "[enhanced_timer][pool]")
       [&]()
       {
         pool.getAggregatedStats(aggregated);
-        return aggregated.timersExecuted.load() >= 9;
+        return aggregated.timersExecuted.load() >= 9 && total_executed.load() >= 9;
       }));
     REQUIRE(total_executed.load() == 9);
     REQUIRE(aggregated.timersScheduled.load() == 9);

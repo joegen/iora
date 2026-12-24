@@ -23,6 +23,7 @@
 using namespace iora::core;
 using namespace std::chrono_literals;
 using iora::test::FireTimes;
+using iora::test::MEASURED_RUNS;
 using iora::test::medianOf;
 using iora::test::toMs;
 using iora::test::waitFor;
@@ -30,7 +31,6 @@ using iora::test::waitFor;
 namespace
 {
 using SteadyClock = std::chrono::steady_clock;
-constexpr SteadyClock::rep NOT_FIRED = -1;
 
 // How many passes of the tick thread may note a time between the deadline of a
 // timer and its firing. The bucket of a timer is due at most one tick after the
@@ -48,20 +48,9 @@ struct TimerCell
   std::chrono::milliseconds delay{0};
   SteadyClock::time_point before{}; // read before the schedule call
   SteadyClock::time_point after{};  // read after it
-  std::atomic<SteadyClock::rep> firstFire{NOT_FIRED};
-  std::atomic<int> fireCount{0};
+  FireTimes fires;
 
-  void fire()
-  {
-    auto expected = NOT_FIRED;
-    firstFire.compare_exchange_strong(expected, SteadyClock::now().time_since_epoch().count());
-    fireCount.fetch_add(1);
-  }
-
-  SteadyClock::time_point firedAt() const
-  {
-    return SteadyClock::time_point{SteadyClock::duration(firstFire.load())};
-  }
+  SteadyClock::time_point firedAt() const { return fires.all().at(0); }
 };
 
 // A deque never moves its elements, so the cell each callback holds stays valid
@@ -93,7 +82,7 @@ TimerId scheduleCell(Scheduler &scheduler, TimerCells &cells, std::chrono::milli
   auto &cell = cells.emplace_back();
   cell.delay = delay;
   cell.before = SteadyClock::now();
-  const auto id = scheduler.schedule(delay, [&cell]() { cell.fire(); });
+  const auto id = scheduler.schedule(delay, [&cell]() { cell.fires.record(); });
   cell.after = SteadyClock::now();
   REQUIRE(id != InvalidTimerId);
   return id;
@@ -122,19 +111,19 @@ bool waitAllFired(const TimerCells &cells)
     [&]()
     {
       return std::all_of(cells.begin(), cells.end(),
-                         [](const TimerCell &c) { return c.fireCount.load() >= 1; });
+                         [](const TimerCell &c) { return c.fires.count() >= 1; });
     },
     10s);
 }
 
-// Each timer fired once, and less than one tick before its deadline at most.
+// Each timer fired once, and not more than one tick before its deadline.
 void checkFiredOnceNotEarly(const TimerCells &cells, std::chrono::milliseconds tick)
 {
   for (std::size_t i = 0; i < cells.size(); ++i)
   {
     const auto &cell = cells[i];
     INFO("cell " << i << ": delay " << cell.delay.count() << " ms");
-    REQUIRE(cell.fireCount.load() == 1);
+    REQUIRE(cell.fires.count() == 1);
     CHECK(toMs(cell.firedAt() - cell.before) >= toMs(cell.delay - tick));
   }
 }
@@ -156,9 +145,10 @@ void checkNotLate(const TimerCells &cells, const PassLog &passes, std::chrono::m
   {
     const auto &cell = cells[i];
     const auto deadline = cell.after + cell.delay;
+    const auto fired = cell.firedAt();
     const auto latePasses =
       std::count_if(times.begin(), times.end(), [&](SteadyClock::time_point t)
-                    { return t > deadline && t <= cell.firedAt(); });
+                    { return t > deadline && t <= fired; });
     INFO("cell " << i << ": delay " << cell.delay.count() << " ms");
     CHECK(latePasses <= LATE_PASSES);
   }
@@ -175,26 +165,29 @@ void finishAndCheckTimes(TimingWheel &tw, const TimerCells &cells, const PassLog
   checkNotLate(cells, passes, tw.tickDuration());
 }
 
-// Median time in ms from the schedule call to the firing, over 11 new wheels.
-// The timer is scheduled directly after start(), so each run has the same tick
-// phase. The runs come one after the other: one stall changes one value only.
-double medianFireMs(std::chrono::milliseconds delay, std::chrono::milliseconds tick,
-                    std::size_t ticksPerWheel, std::size_t numWheels)
+// Fastest time in ms from start() to the firing of one timer that is scheduled
+// directly after start(), over several new wheels. The bucket of the timer is due
+// a fixed number of ticks after start(), so load and stalls only add time. The
+// fastest run shows the delay of the wheel itself. The wheel is otherwise idle:
+// a pass log would give every pass work and hide a slow idle wheel.
+double fastestFireMs(std::chrono::milliseconds delay, std::chrono::milliseconds tick,
+                     std::size_t ticksPerWheel, std::size_t numWheels)
 {
   std::vector<double> fireMs;
-  for (int run = 0; run < 11; ++run)
+  for (int run = 0; run < MEASURED_RUNS; ++run)
   {
     INFO("run " << run);
     TimerCells cells;
-    PassLog passes;
     TimingWheel tw(tick, ticksPerWheel, numWheels);
+    const auto start = SteadyClock::now();
     tw.start();
     scheduleCell(tw, cells, delay);
-    passes.start(tw);
-    finishAndCheckTimes(tw, cells, passes);
-    fireMs.push_back(toMs(cells.front().firedAt() - cells.front().before));
+    REQUIRE(waitAllFired(cells));
+    tw.stop();
+    checkFiredOnceNotEarly(cells, tick);
+    fireMs.push_back(toMs(cells.front().firedAt() - start));
   }
-  return medianOf(fireMs);
+  return *std::min_element(fireMs.begin(), fireMs.end());
 }
 
 // Waits until the wheel has fired a new timer with this delay. A live timer
@@ -505,18 +498,19 @@ TEST_CASE("TW: ITimerService::tickDuration defaults to a 0 sentinel for a "
 
 TEST_CASE("TW: multiple timers fire in order", "[timing_wheel]")
 {
-  // All delays are in level 0. Timers of the same or the next tick may swap.
-  iora::test::FiringOrder order;
+  // Each limit is far below the 25 ms between two deadlines, so timers that keep
+  // the limits also fire in order.
+  TimerCells cells;
+  PassLog passes;
   TimingWheel tw(5ms, 16, 2);
   tw.start();
+  passes.start(tw);
 
-  order.schedule(70ms, scheduleOn(tw));
-  order.schedule(20ms, scheduleOn(tw));
-  order.schedule(45ms, scheduleOn(tw));
+  scheduleCell(tw, cells, 70ms);
+  scheduleCell(tw, cells, 20ms);
+  scheduleCell(tw, cells, 45ms);
 
-  REQUIRE(waitFor([&]() { return order.allFired(); }));
-  tw.stop();
-  order.check(2 * tw.tickDuration());
+  finishAndCheckTimes(tw, cells, passes);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -597,8 +591,10 @@ TEST_CASE("TW: drain cancels future timers without firing", "[timing_wheel][drai
 
 TEST_CASE("TW: drain timeout cancels remaining", "[timing_wheel][drain]")
 {
-  // Use 2000ms tick so tick thread won't fire the 5ms timers before drain
-  TimingWheel tw(2000ms, 16, 2);
+  // The tick is longer than the sleep below plus a stall, so the tick thread does
+  // not fire the 5ms timers. It is shorter than the drain timeout, because drain()
+  // can wait one tick for the tick thread.
+  TimingWheel tw(400ms, 16, 2);
   tw.start();
 
   // The third callback uses up the whole timeout of the drain
@@ -646,7 +642,7 @@ TEST_CASE("TW: drain fires expired timers in deadline order", "[timing_wheel][dr
   // Drain should fire in deadline order (earliest first)
   auto stats = tw.drain(5000ms);
 
-  order.check(0ms);
+  order.check();
   REQUIRE(stats.cancelled == 0);
 }
 
@@ -675,15 +671,17 @@ TEST_CASE("TW: dispatcher receives callbacks", "[timing_wheel][dispatch]")
     cb(); // execute immediately but count the dispatch
   };
 
+  TimerCells cells;
+  PassLog passes;
   TimingWheel tw(5ms, 16, 2, dispatcher);
   tw.start();
+  passes.start(tw);
 
-  tw.schedule(10ms, []() {});
-  tw.schedule(10ms, []() {});
+  scheduleCell(tw, cells, 10ms);
+  scheduleCell(tw, cells, 10ms);
 
-  CHECK(waitFor([&]() { return dispatchCount.load() >= 2; }));
-  tw.stop();
-  REQUIRE(dispatchCount.load() == 2);
+  finishAndCheckTimes(tw, cells, passes);
+  REQUIRE(dispatchCount.load() == 2 + static_cast<int>(passes.times.count()));
 }
 
 TEST_CASE("TW: adapter reschedule", "[timing_wheel][adapter]")
@@ -775,6 +773,8 @@ TEST_CASE("TW: over-range delay does not fire early (numWheels>=2)",
   tw.start();
   passes.start(tw);
 
+  // Two timers, so that the top-level bucket defers more than one
+  scheduleCell(tw, cells, 240ms);
   scheduleCell(tw, cells, 240ms);
 
   finishAndCheckTimes(tw, cells, passes);
@@ -820,7 +820,7 @@ TEST_CASE("TW: last in-range delay is not clamped (boundary)",
 {
   // span = 4 * 10ms = 40ms; 35ms (raw ticks 3 < 4) is the last-in-range region
   // and must fire at its true deadline, not be deferred/clamped.
-  const auto fireMs = medianFireMs(35ms, 10ms, 4, 1);
+  const auto fireMs = fastestFireMs(35ms, 10ms, 4, 1);
   CHECK(fireMs >= 30.0);
   CHECK(fireMs <= 65.0);
 }
@@ -880,7 +880,7 @@ TEST_CASE("TW: in-range timer is not delayed by the deadline gate (R7)",
 {
   // The collectFromBucket deadline gate must not add latency to normal timers:
   // a near-boundary in-range timer still fires within ~one tick of its deadline.
-  const auto fireMs = medianFireMs(50ms, 10ms, 16, 2);
+  const auto fireMs = fastestFireMs(50ms, 10ms, 16, 2);
   CHECK(fireMs >= 45.0);
   CHECK(fireMs <= 65.0);
 }
@@ -913,7 +913,7 @@ TEST_CASE("TW: exact over-range boundary (ticks == ticksPerWheel) defers, not ea
   // detection — the collectFromBucket deadline gate re-defers a boundary entry
   // regardless of which branch insertEntry took, making that off-by-one
   // behavior-invisible and, with the gate, behavior-equivalent.)
-  const auto fireMs = medianFireMs(40ms, 10ms, 4, 1);
+  const auto fireMs = fastestFireMs(40ms, 10ms, 4, 1);
   CHECK(fireMs >= 35.0);
   CHECK(fireMs <= 75.0);
 }
@@ -1012,7 +1012,6 @@ TEST_CASE("TW: SIP production geometry over-range does not misfire early or hang
   // misfire in a short window, does not hang, stays live in _entryMap, and remains
   // cancellable despite the furthest-bucket clamp.
   std::atomic<int> overRangeFired{0};
-  TimerCells cells;
   TimingWheel tw(10ms, 64, 3);
   tw.start();
 
@@ -1022,8 +1021,7 @@ TEST_CASE("TW: SIP production geometry over-range does not misfire early or hang
   REQUIRE(idClient != InvalidTimerId);
   REQUIRE(tw.pendingCount() == 2);
 
-  scheduleCell(tw, cells, 200ms); // background ticks run; must not misfire/hang
-  REQUIRE(waitAllFired(cells));
+  runWitness(tw, 200ms); // background ticks run; must not misfire/hang
   CHECK(overRangeFired.load() == 0);  // over-range did NOT misfire early
   CHECK(tw.pendingCount() == 2);      // the two over-range still pending (clamped)
 
@@ -1110,10 +1108,9 @@ TEST_CASE("TW: level-1 timers fire on time at every level-0 position (SIP geomet
   // start(), 3200 ms and 640 ms (the offset-0 pending bucket) were ~640 ms late
   // with the old placement; the sweep moves the level-0 position across the
   // level-1 slot.
-  constexpr auto tick = 10ms;
   TimerCells cells;
   PassLog passes;
-  TimingWheel tw(tick, 64, 3);
+  TimingWheel tw(10ms, 64, 3);
   tw.start();
   const auto start = SteadyClock::now();
   passes.start(tw);
@@ -1137,10 +1134,9 @@ TEST_CASE("TW: level-2 timers fire on time at every level-0 position", "[timing_
   // 1280 ms is the level-2 offset-0 pending bucket (old placement: ~1280 ms
   // late); 1500 ms re-inserts level 2 -> level 1 -> level 0 (old: ~1060 ms
   // late).
-  constexpr auto tick = 5ms;
   TimerCells cells;
   PassLog passes;
-  TimingWheel tw(tick, 16, 3);
+  TimingWheel tw(5ms, 16, 3);
   tw.start();
   const auto start = SteadyClock::now();
   passes.start(tw);
@@ -1163,11 +1159,10 @@ TEST_CASE("TW: a slow callback on every pass does not make later timers late",
   // The thief re-schedules itself at 0 ms and sleeps 4 ms, so every pass takes
   // ~14 ms of a 10 ms tick. Dropping the part of a tick left over each pass
   // made a 2000 ms timer fire near 2800 ms.
-  constexpr auto tick = 10ms;
   std::function<void()> thief;
   TimerCells cells;
   PassLog passes;
-  TimingWheel tw(tick, 1024, 1);
+  TimingWheel tw(10ms, 1024, 1);
   thief = [&]()
   {
     std::this_thread::sleep_for(4ms);
