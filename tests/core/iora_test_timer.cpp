@@ -6,38 +6,14 @@
 
 using namespace iora::core;
 using namespace std::chrono_literals;
+using iora::test::FireTimes;
+using iora::test::medianOf;
+using iora::test::toMs;
 using iora::test::waitFor;
 
 namespace
 {
 using SteadyClock = std::chrono::steady_clock;
-
-/// Times at which a timer fired, written on the timer thread.
-class FireTimes
-{
-public:
-  void record()
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-    _times.push_back(SteadyClock::now());
-  }
-
-  std::size_t count() const
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-    return _times.size();
-  }
-
-  std::vector<SteadyClock::time_point> all() const
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-    return _times;
-  }
-
-private:
-  mutable std::mutex _mutex;
-  std::vector<SteadyClock::time_point> _times;
-};
 
 /// Waits until the timer thread has run a new timer that is due after `delay`.
 /// The service fires timers in the order of their deadlines on one thread, so
@@ -57,22 +33,43 @@ void checkNotEarly(const FireTimes &fires, SteadyClock::time_point start,
   for (const auto &at : fires.all())
   {
     due += interval;
-    CHECK(at >= due);
+    CHECK(toMs(at - due) >= 0.0);
   }
 }
 
-/// Median time from `from()` to the return of drain(), over 11 services. One
-/// stall of the host changes one or two of the values, not the median.
-template <typename Prepare>
-std::chrono::microseconds medianDrainLatency(Prepare prepare)
+// One run after the other, so that one stall of the host changes one value only.
+constexpr int MEDIAN_RUNS = 11;
+
+/// Median time in ms from the due time of a timer to its firing.
+/// `fire(service, fires)` schedules one timer that records into `fires`, waits
+/// until it has fired and returns its due time.
+template <typename Fire>
+double medianLatenessMs(Fire fire)
 {
-  std::vector<std::chrono::microseconds> latencies;
-  for (int i = 0; i < 11; ++i)
+  std::vector<double> lateness;
+  for (int i = 0; i < MEDIAN_RUNS; ++i)
+  {
+    FireTimes fires;
+    TimerService service;
+    const SteadyClock::time_point due = fire(service, fires);
+    lateness.push_back(toMs(fires.all().at(0) - due));
+  }
+  return medianOf(lateness);
+}
+
+/// Median time in ms that drain() needs after its start, or after the due time
+/// of the last timer when that is later. `prepare(service, fires)` schedules the
+/// timers and returns that due time.
+template <typename Prepare>
+double medianDrainLatencyMs(Prepare prepare)
+{
+  std::vector<double> latencies;
+  for (int i = 0; i < MEDIAN_RUNS; ++i)
   {
     auto config = TimerConfigBuilder().enableStatistics(true).build();
     FireTimes fires;
     TimerService service(config);
-    prepare(service, fires);
+    const SteadyClock::time_point due = prepare(service, fires);
 
     const auto start = SteadyClock::now();
     const auto result = service.drain(5000);
@@ -80,13 +77,10 @@ std::chrono::microseconds medianDrainLatency(Prepare prepare)
 
     REQUIRE(result.success);
     REQUIRE(service.getInFlightCount() == 0);
-    const auto times = fires.all();
-    REQUIRE_FALSE(times.empty());
-    latencies.push_back(std::chrono::duration_cast<std::chrono::microseconds>(
-      end - std::max(start, times.back())));
+    REQUIRE(fires.count() >= 1);
+    latencies.push_back(toMs(end - std::max(start, due)));
   }
-  std::sort(latencies.begin(), latencies.end());
-  return latencies[latencies.size() / 2];
+  return medianOf(latencies);
 }
 } // namespace
 
@@ -163,6 +157,37 @@ TEST_CASE("TimerService basic functionality", "[enhanced_timer][basic]")
 
     REQUIRE(waitFor([&]() { return order.allFired(); }));
     order.check(0ms);
+  }
+}
+
+TEST_CASE("Timers fire on time", "[enhanced_timer][lateness]")
+{
+  SECTION("TimerService")
+  {
+    const auto lateness = medianLatenessMs(
+      [](TimerService &service, FireTimes &fires)
+      {
+        REQUIRE(service.scheduleAfter(25ms, [&fires]() { fires.record(); }) != 0);
+        const auto due = SteadyClock::now() + 25ms;
+        REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
+        return due;
+      });
+    CHECK(lateness <= 10.0);
+  }
+
+  SECTION("SteadyTimer")
+  {
+    const auto lateness = medianLatenessMs(
+      [](TimerService &service, FireTimes &fires)
+      {
+        SteadyTimer timer(service);
+        timer.expiresAfter(25ms);
+        const auto due = SteadyClock::now() + 25ms;
+        timer.asyncWait([&fires]() { fires.record(); });
+        REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
+        return due;
+      });
+    CHECK(lateness <= 10.0);
   }
 }
 
@@ -511,7 +536,6 @@ TEST_CASE("TimerServicePool functionality", "[enhanced_timer][pool]")
     REQUIRE(waitFor(
       [&]()
       {
-        aggregated.reset();
         pool.getAggregatedStats(aggregated);
         return aggregated.timersExecuted.load() >= 9;
       }));
@@ -582,13 +606,15 @@ TEST_CASE("Timer configuration options", "[enhanced_timer][config]")
 
     auto logger = std::make_shared<TestTimerLogger>();
 
+    bool ran = false;
     REQUIRE_NOTHROW(
       [&]()
       {
         TimerService service(config, logger);
         service.scheduleAfter(1ms, []() {});
-        REQUIRE(waitFor([&]() { return service.getStats().timersExecuted.load() >= 1; }));
+        ran = waitFor([&]() { return service.getStats().timersExecuted.load() >= 1; });
       }());
+    REQUIRE(ran);
   }
 }
 
@@ -828,21 +854,24 @@ TEST_CASE("TimerService thread safety: F5 drain promptness", "[enhanced_timer][t
 {
   SECTION("drain completes promptly after last callback")
   {
-    // From the last callback to the return of drain()
-    const auto latency = medianDrainLatency(
+    const auto latency = medianDrainLatencyMs(
       [](TimerService &service, FireTimes &fires)
-      { service.scheduleAfter(10ms, [&fires]() { fires.record(); }); });
-    CHECK(latency < 10ms);
+      {
+        REQUIRE(service.scheduleAfter(10ms, [&fires]() { fires.record(); }) != 0);
+        return SteadyClock::now() + 10ms;
+      });
+    CHECK(latency < 10.0);
   }
 
   SECTION("drain with periodic timer completes promptly")
   {
-    const auto latency = medianDrainLatency(
+    const auto latency = medianDrainLatencyMs(
       [](TimerService &service, FireTimes &fires)
       {
-        service.schedulePeriodic(20ms, [&fires]() { fires.record(); });
+        REQUIRE(service.schedulePeriodic(20ms, [&fires]() { fires.record(); }) != 0);
         REQUIRE(waitFor([&]() { return fires.count() >= 1; }));
+        return SteadyClock::now();
       });
-    CHECK(latency < 10ms);
+    CHECK(latency < 10.0);
   }
 }

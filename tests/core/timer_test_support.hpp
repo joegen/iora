@@ -7,6 +7,7 @@
 
 #include <catch2/catch.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -15,6 +16,50 @@
 
 namespace iora::test
 {
+
+/// \brief Milliseconds as a number: Catch2 prints a chrono value as {?}.
+inline double toMs(std::chrono::duration<double, std::milli> duration)
+{
+  return duration.count();
+}
+
+/// \brief The middle value; a few outliers do not change it.
+template <typename T>
+T medianOf(std::vector<T> values)
+{
+  REQUIRE_FALSE(values.empty());
+  std::sort(values.begin(), values.end());
+  return values[values.size() / 2];
+}
+
+/// \brief Times written on a timer thread and read on the test thread.
+class FireTimes
+{
+public:
+  using Clock = std::chrono::steady_clock;
+
+  void record()
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _times.push_back(Clock::now());
+  }
+
+  std::size_t count() const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _times.size();
+  }
+
+  std::vector<Clock::time_point> all() const
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _times;
+  }
+
+private:
+  mutable std::mutex _mutex;
+  std::vector<Clock::time_point> _times;
+};
 
 /// \brief Checks that timers fire in the order of their deadlines.
 /// The deadline of a timer is known only as a range: a stall of the test thread
@@ -60,7 +105,7 @@ public:
       {
         INFO("timer " << _fired[i] << " fired before timer " << _fired[j]);
         REQUIRE(_fired[i] != _fired[j]);
-        CHECK(_deadlines[_fired[i]].earliest <= _deadlines[_fired[j]].latest + slack);
+        CHECK(toMs(_deadlines[_fired[i]].earliest - _deadlines[_fired[j]].latest) <= toMs(slack));
       }
     }
   }
