@@ -406,7 +406,7 @@ TEST_CASE("TWL: restart cycle joins each tick thread — no zombie (R6 regressio
 
   auto waitAdvance = [&](std::uint64_t from)
   {
-    auto deadline = std::chrono::steady_clock::now() + 1s;
+    auto deadline = std::chrono::steady_clock::now() + 10s; // limit against a hang
     while (tw.testAdvanceCount() <= from &&
            std::chrono::steady_clock::now() < deadline)
     {

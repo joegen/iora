@@ -14,6 +14,8 @@
 #endif
 
 #define CATCH_CONFIG_MAIN
+#include "test_helpers.hpp"
+#include "timer_test_support.hpp"
 #include <catch2/catch.hpp>
 
 #include <iora/core/timing_wheel.hpp>
@@ -23,20 +25,29 @@
 #include <thread>
 
 using namespace iora::core;
+using iora::test::CallbackHold;
+using iora::test::HANG_LIMIT;
+using iora::test::waitFor;
 using namespace std::chrono_literals;
 
 TEST_CASE("TW-reset-ndebug: reset() while RUNNING no-ops and does not corrupt state",
           "[timing_wheel][lifecycle][reset]")
 {
+  std::atomic<int> fired{0};
   TimingWheel tw(5ms, 16, 2);
+  CallbackHold hold;
   tw.start();
   REQUIRE(tw.getState() == TimingWheelState::RUNNING);
 
-  // Live timers present while the tick thread runs.
-  std::atomic<int> fired{0};
+  // The tick thread is blocked in a callback, so no timer below can fire before
+  // the release: the pending count is exact.
+  REQUIRE(tw.schedule(0ms, hold.blocker()) != InvalidTimerId);
+  REQUIRE(waitFor([&]() { return hold.entered(); }, HANG_LIMIT));
+
+  // Five live timers, still pending when reset() is called.
   for (int i = 0; i < 5; ++i)
   {
-    tw.schedule(100ms, [&]() { fired.fetch_add(1); });
+    REQUIRE(tw.schedule(100ms, [&]() { fired.fetch_add(1); }) != InvalidTimerId);
   }
   REQUIRE(tw.pendingCount() == 5);
 
@@ -48,8 +59,10 @@ TEST_CASE("TW-reset-ndebug: reset() while RUNNING no-ops and does not corrupt st
   CHECK(tw.getState() == TimingWheelState::RUNNING);
   CHECK(tw.pendingCount() == 5);
 
-  // And the wheel is still functional: the live timers fire.
-  std::this_thread::sleep_for(200ms);
+  // And the wheel is still functional: the live timers fire, each one once.
+  hold.release();
+  CHECK(waitFor([&]() { return fired.load() == 5; }, HANG_LIMIT));
+  std::this_thread::sleep_for(100ms); // 20 ticks: a second firing would show
   tw.stop();
   CHECK(fired.load() == 5);
 }

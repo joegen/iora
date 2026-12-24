@@ -8,9 +8,12 @@
 #include <catch2/catch.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -35,6 +38,36 @@ T medianOf(std::vector<T> values)
 /// \brief How often a time is measured. The runs come one after the other, so one
 /// stall of the host changes one value only.
 constexpr int MEASURED_RUNS = 11;
+
+/// \brief Limit of a wait that ends as soon as the expected thing happens. It turns
+/// a hang into a failure; it says nothing about speed.
+constexpr std::chrono::milliseconds HANG_LIMIT = std::chrono::seconds(10);
+
+/// \brief Blocks a timer callback until release() or the end of the hold.
+/// Declare it after the service or wheel: then no destructor waits for a blocked callback.
+class CallbackHold
+{
+public:
+  CallbackHold() : _released(_release.get_future().share()) {}
+
+  /// \brief The call that blocks. After the release it returns at once.
+  std::function<void()> blocker() const
+  {
+    return [entered = _entered, released = _released]()
+    {
+      entered->store(true);
+      released.wait();
+    };
+  }
+
+  bool entered() const { return _entered->load(); }
+  void release() { _release.set_value(); }
+
+private:
+  std::shared_ptr<std::atomic<bool>> _entered{std::make_shared<std::atomic<bool>>(false)};
+  std::promise<void> _release; // its destruction releases the callback too
+  std::shared_future<void> _released;
+};
 
 /// \brief Times written on a timer thread and read on the test thread.
 class FireTimes

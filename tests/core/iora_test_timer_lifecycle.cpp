@@ -5,6 +5,7 @@
 
 #define CATCH_CONFIG_MAIN
 #include "test_helpers.hpp"
+#include "timer_test_support.hpp"
 #include <catch2/catch.hpp>
 #include <iora/common/i_lifecycle_managed.hpp>
 #include <iora/core/timer.hpp>
@@ -17,9 +18,198 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace iora::core;
 using namespace iora::common;
+using iora::test::CallbackHold;
+using iora::test::HANG_LIMIT;
+using iora::test::MEASURED_RUNS;
+using iora::test::medianOf;
+using iora::test::toMs;
+using iora::test::waitFor;
+
+namespace
+{
+/// Runs timer.drain(timeoutMs) on a worker thread joined with a bounded wait.
+/// Under the UNFIXED code drain(0) hangs forever with an active periodic; the
+/// bounded wait turns that into a test FAILURE rather than a suite hang. On a
+/// detected hang the worker is left detached (still blocked inside drain), so a
+/// hang-sensitive caller MUST leak its TimerService (never destroy it while the
+/// worker is inside drain) — see requireDrainedOrLeak.
+struct BoundedDrain
+{
+  bool completed{false};
+  LifecycleResult result;
+};
+
+BoundedDrain runBoundedDrain(TimerService &timer, std::uint32_t timeoutMs)
+{
+  auto prom = std::make_shared<std::promise<LifecycleResult>>();
+  auto fut = prom->get_future();
+  std::thread worker([&timer, timeoutMs, prom]() { prom->set_value(timer.drain(timeoutMs)); });
+
+  BoundedDrain out;
+  if (fut.wait_for(HANG_LIMIT) == std::future_status::ready)
+  {
+    out.completed = true;
+    out.result = fut.get();
+    worker.join();
+  }
+  else
+  {
+    out.completed = false;
+    worker.detach(); // caller must leak `timer`
+  }
+  return out;
+}
+
+/// If the drain hung, leak the heap TimerService (its worker is still blocked
+/// inside drain, so it must never be destroyed) and FAIL. Otherwise a no-op.
+void requireDrainedOrLeak(BoundedDrain &bd, std::unique_ptr<TimerService> &timer, const char *what)
+{
+  if (!bd.completed)
+  {
+    timer.release(); // worker still inside drain(0) — leak, do not destroy
+    FAIL(what);
+  }
+}
+
+/// Runs drain() on a worker, stores the result and then sets `returned` (release).
+/// For the cases in which the test thread has something to do while drain() runs:
+/// see that it has not returned yet, release a callback, or call stop().
+/// runBoundedDrain can only wait. The result/flag live in a heap State owned by a
+/// shared_ptr captured BY VALUE into the worker lambda (never `this`), so a
+/// detached worker after a non-permanent hang writes only to still-live memory.
+struct DrainWorker
+{
+  struct State
+  {
+    std::atomic<bool> returned{false};
+    LifecycleResult result;
+  };
+  std::shared_ptr<State> state{std::make_shared<State>()};
+  std::thread worker;
+
+  void start(TimerService &timer, std::uint32_t timeoutMs)
+  {
+    auto st = state; // shared_ptr copy — keeps State alive for a detached worker
+    worker = std::thread(
+      [st, &timer, timeoutMs]()
+      {
+        LifecycleResult r = timer.drain(timeoutMs);
+        st->result = r;
+        st->returned.store(true, std::memory_order_release);
+      });
+  }
+
+  bool returnedNow() const { return state->returned.load(std::memory_order_acquire); }
+  const LifecycleResult &result() const { return state->result; }
+
+  bool waitReturned(std::chrono::milliseconds bound) const
+  {
+    return waitFor([this]() { return returnedNow(); }, bound);
+  }
+};
+
+/// RAII safety net for a DrainWorker driving a heap TimerService: on scope exit
+/// (including an assertion-failure unwind) it joins the worker if drain has
+/// returned, otherwise it detaches the worker and LEAKS the TimerService so the
+/// still-blocked worker never touches freed memory. This prevents std::terminate
+/// (a joinable thread destroyed during unwind) and a TimerService UAF. The
+/// worker's DrainWorker::State is heap-owned via shared_ptr, so it too survives
+/// a detach. A callback of a leaked service can still run, so the state that
+/// callbacks use is a shared_ptr, captured by value. A CallbackHold is declared
+/// after the guard: it releases its callback before the guard waits.
+struct DrainWorkerGuard
+{
+  DrainWorker &dw;
+  std::unique_ptr<TimerService> &timer;
+  ~DrainWorkerGuard()
+  {
+    if (!dw.worker.joinable())
+    {
+      return; // never started
+    }
+    if (dw.waitReturned(std::chrono::seconds(3)))
+    {
+      dw.worker.join();
+    }
+    else
+    {
+      dw.worker.detach();
+      timer.release(); // leak: worker still inside drain
+    }
+  }
+};
+
+/// Blocks the run loop. Timers scheduled after this call stay pending until the release.
+void holdRunLoop(TimerService &timer, const CallbackHold &hold)
+{
+  REQUIRE(timer.scheduleAfter(std::chrono::milliseconds(0), hold.blocker()) != 0);
+  REQUIRE(waitFor([&]() { return hold.entered(); }, HANG_LIMIT));
+}
+
+/// Runs drain() while `hold` blocks the run loop, so that every timer is pending when
+/// drain() counts. At least one timer must be one that drain() cancels: it counts and
+/// cancels in one step under one lock, so a smaller in-flight number shows that both
+/// are done. The state Draining comes earlier and does not show it.
+void drainPending(TimerService &timer, CallbackHold &hold, DrainWorker &dw, std::uint32_t timeoutMs)
+{
+  const auto pending = timer.getInFlightCount();
+  dw.start(timer, timeoutMs);
+  REQUIRE(waitFor([&]() { return timer.getInFlightCount() < pending; }, HANG_LIMIT));
+  hold.release();
+  REQUIRE(dw.waitReturned(HANG_LIMIT));
+}
+
+/// drain(timeoutMs) must not return while a one-shot callback is executing.
+void checkDrainWaitsForCallback(std::uint32_t timeoutMs)
+{
+  auto handlerDone = std::make_shared<std::atomic<bool>>(false);
+  auto timer = std::make_unique<TimerService>();
+  DrainWorker dw;
+  DrainWorkerGuard guard{dw, timer};
+  CallbackHold hold;
+  REQUIRE(timer->scheduleAfter(std::chrono::milliseconds(10),
+                               [handlerDone, block = hold.blocker()]()
+                               {
+                                 block();
+                                 handlerDone->store(true);
+                               }) != 0);
+  REQUIRE(waitFor([&]() { return hold.entered(); }, HANG_LIMIT));
+
+  dw.start(*timer, timeoutMs);
+  REQUIRE(waitFor([&]() { return timer->getState() == LifecycleState::Draining; }, HANG_LIMIT));
+
+  // Must NOT return while the callback is blocked.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  REQUIRE(dw.returnedNow() == false);
+  REQUIRE(handlerDone->load() == false);
+
+  hold.release();
+  REQUIRE(dw.waitReturned(HANG_LIMIT));
+  REQUIRE(dw.result().success == true);
+  REQUIRE(dw.result().newState == LifecycleState::Draining);
+  REQUIRE(handlerDone->load() == true);
+  REQUIRE(dw.result().drainStats.has_value());
+  REQUIRE(dw.result().drainStats->remaining == 0);
+}
+
+/// Sees the warning that stop() logs when its own drain has timed out.
+struct StopDrainFailedLogger : TimerLogger
+{
+  std::atomic<bool> seen{false};
+
+  void log(Level, const std::string &message, TimerError, int) override
+  {
+    if (message.find("Drain failed during stop") != std::string::npos)
+    {
+      seen.store(true);
+    }
+  }
+};
+} // namespace
 
 // ══════════════════════════════════════════════════════════════════════════
 // Test: Basic State Transitions
@@ -51,15 +241,14 @@ TEST_CASE("TimerService lifecycle: start() from Running state", "[timer][lifecyc
 
 TEST_CASE("TimerService lifecycle: drain() stops accepting new timers", "[timer][lifecycle][drain]")
 {
+  std::atomic<int> counter{0};
   TimerService timer;
 
   // Schedule a timer before drain
-  std::atomic<int> counter{0};
   auto id1 = timer.scheduleAfter(std::chrono::milliseconds(50), [&counter]() { counter.fetch_add(1); });
   REQUIRE(id1 != 0);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-  REQUIRE(counter.load() == 1);
+  REQUIRE(waitFor([&]() { return counter.load() == 1; }, HANG_LIMIT));
 
   // Drain the timer service
   auto result = timer.drain(5000);
@@ -79,51 +268,19 @@ TEST_CASE("TimerService lifecycle: drain() stops accepting new timers", "[timer]
 
 TEST_CASE("TimerService lifecycle: drain() waits for in-flight timers", "[timer][lifecycle][drain][inflight]")
 {
-  TimerService timer;
-
-  std::atomic<int> counter{0};
-  std::atomic<bool> timerStarted{false};
-  std::atomic<bool> timerFinished{false};
-
-  // Schedule a timer with a quick callback
-  timer.scheduleAfter(std::chrono::milliseconds(50),
-                      [&]()
-                      {
-                        timerStarted.store(true);
-                        counter.fetch_add(1);
-                        timerFinished.store(true);
-                      });
-
-  // Give timer time to be scheduled
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-  // Drain the timer service - should wait for scheduled timer to execute
-  auto result = timer.drain(2000);
-
-  REQUIRE(result.success == true);
-  REQUIRE(result.newState == LifecycleState::Draining);
-  REQUIRE(timerFinished.load() == true);
-  REQUIRE(counter.load() == 1);
-
-  // Verify drain statistics
-  REQUIRE(result.drainStats.has_value());
-  REQUIRE(result.drainStats->remaining == 0);
+  checkDrainWaitsForCallback(10000);
 }
 
 TEST_CASE("TimerService lifecycle: drain() cancels far-future timers", "[timer][lifecycle][drain][timeout]")
 {
+  std::atomic<int> timerCount{0};
   TimerService timer;
 
-  std::atomic<int> timerCount{0};
-
-  // Schedule multiple timers with delays beyond the drain timeout
+  // Schedule multiple timers with delays far beyond the drain timeout
   for (int i = 0; i < 5; ++i)
   {
-    timer.scheduleAfter(std::chrono::milliseconds(2000 + i * 100),
-                        [&timerCount]()
-                        {
-                          timerCount.fetch_add(1);
-                        });
+    REQUIRE(timer.scheduleAfter(std::chrono::seconds(60 + i),
+                                [&timerCount]() { timerCount.fetch_add(1); }) != 0);
   }
 
   // Drain with short timeout — timers are beyond the drain deadline,
@@ -165,39 +322,26 @@ TEST_CASE("TimerService lifecycle: drain() with no in-flight timers", "[timer][l
 
 TEST_CASE("TimerService lifecycle: getInFlightCount() accuracy", "[timer][lifecycle][inflight]")
 {
+  std::atomic<int> ran{0};
   TimerService timer;
+  CallbackHold hold;
 
   // Initially should be 0
   REQUIRE(timer.getInFlightCount() == 0);
 
-  std::atomic<int> startedCount{0};
-  std::atomic<bool> timersCanFinish{false};
-
-  // Schedule 3 timers that will execute sequentially
+  holdRunLoop(timer, hold);
   for (int i = 0; i < 3; ++i)
   {
-    timer.scheduleAfter(std::chrono::milliseconds(50 + i * 10),
-                        [&]()
-                        {
-                          startedCount.fetch_add(1);
-                          while (!timersCanFinish.load())
-                          {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                          }
-                        });
+    REQUIRE(timer.scheduleAfter(std::chrono::milliseconds(50 + i * 10),
+                                [&ran]() { ran.fetch_add(1); }) != 0);
   }
 
-  // Wait a bit for timers to be scheduled
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // The three pending timers. The callback that blocks the run loop is executing
+  // and does not count.
+  REQUIRE(timer.getInFlightCount() == 3);
 
-  // In-flight count should show pending timers
-  auto inFlight = timer.getInFlightCount();
-  REQUIRE(inFlight == 3); // All 3 timers are scheduled but not yet executed
-
-  // Let timers finish
-  std::this_thread::sleep_for(std::chrono::milliseconds(100)); // Wait for first timer to start
-  timersCanFinish.store(true);
-  std::this_thread::sleep_for(std::chrono::milliseconds(500)); // Wait for all to complete
+  hold.release();
+  REQUIRE(waitFor([&]() { return ran.load() == 3; }, HANG_LIMIT));
 
   // In-flight count should be 0 now
   REQUIRE(timer.getInFlightCount() == 0);
@@ -209,17 +353,15 @@ TEST_CASE("TimerService lifecycle: getInFlightCount() accuracy", "[timer][lifecy
 
 TEST_CASE("TimerService lifecycle: stop() from Running state auto-drains", "[timer][lifecycle][stop]")
 {
-  TimerService timer;
-
   std::atomic<int> counter{0};
-  timer.scheduleAfter(std::chrono::milliseconds(50),
-                      [&counter]()
-                      {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                        counter.fetch_add(1);
-                      });
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(80)); // Let timer start
+  TimerService timer;
+  REQUIRE(timer.scheduleAfter(std::chrono::milliseconds(50),
+                              [&counter]()
+                              {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                counter.fetch_add(1);
+                              }) != 0);
+  REQUIRE(timer.scheduleAfter(std::chrono::seconds(60), []() {}) != 0);
 
   // Stop from Running - should drain first
   auto result = timer.stop();
@@ -227,6 +369,9 @@ TEST_CASE("TimerService lifecycle: stop() from Running state auto-drains", "[tim
   REQUIRE(result.success == true);
   REQUIRE(result.newState == LifecycleState::Stopped);
   REQUIRE(timer.getState() == LifecycleState::Stopped);
+  // Only the drain cancels the 60 s timer. Before the counter: without the drain
+  // the counter can be wrong too.
+  REQUIRE(timer.getInFlightCount() == 0);
   REQUIRE(counter.load() == 1); // Timer should have completed
 }
 
@@ -296,39 +441,25 @@ TEST_CASE("TimerService lifecycle: reset() cannot be called from Running state",
 
 TEST_CASE("TimerService lifecycle: reset() clears timer state", "[timer][lifecycle][reset][clear]")
 {
+  // Each callback owns one of the two objects, so the objects show whether the
+  // service still holds the callbacks.
+  auto oneShot = std::make_shared<int>(0);
+  auto periodic = std::make_shared<int>(0);
+  std::weak_ptr<int> oneShotRef = oneShot;
+  std::weak_ptr<int> periodicRef = periodic;
+
   TimerService timer;
+  REQUIRE(timer.scheduleAfter(std::chrono::seconds(60), [p = std::move(oneShot)]() {}) != 0);
+  REQUIRE(timer.schedulePeriodic(std::chrono::seconds(60), [p = std::move(periodic)]() {}) != 0);
 
-  // Schedule some timers
-  std::atomic<bool> blockTimers{true};
-  timer.scheduleAfter(std::chrono::milliseconds(50),
-                      [&]()
-                      {
-                        while (blockTimers.load())
-                        {
-                          std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                        }
-                      });
+  // stop() cancels the timers but keeps their records
+  REQUIRE(timer.stop().success == true);
+  REQUIRE_FALSE(oneShotRef.expired());
+  REQUIRE_FALSE(periodicRef.expired());
 
-  for (int i = 0; i < 5; ++i)
-  {
-    timer.scheduleAfter(std::chrono::milliseconds(100 + i * 50), []() {});
-  }
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(80));
-
-  // Should have timers scheduled
-  auto inFlight1 = timer.getInFlightCount();
-  INFO("In-flight before stop: " << inFlight1);
-
-  // Stop and reset
-  blockTimers.store(false);
-  auto stopResult = timer.stop();
-  REQUIRE(stopResult.success == true);
-
-  auto resetResult = timer.reset();
-  REQUIRE(resetResult.success == true);
-
-  // After reset, in-flight count should be 0
+  REQUIRE(timer.reset().success == true);
+  REQUIRE(oneShotRef.expired());
+  REQUIRE(periodicRef.expired());
   REQUIRE(timer.getInFlightCount() == 0);
 }
 
@@ -338,14 +469,16 @@ TEST_CASE("TimerService lifecycle: reset() clears timer state", "[timer][lifecyc
 
 TEST_CASE("TimerService lifecycle: Full cycle - Running → Draining → Stopped → Reset → Running", "[timer][lifecycle][full-cycle]")
 {
+  std::atomic<int> counter{0};
   TimerService timer;
 
   // 1. Initial state: Running
   REQUIRE(timer.getState() == LifecycleState::Running);
 
-  std::atomic<int> counter{0};
-  timer.scheduleAfter(std::chrono::milliseconds(50), [&counter]() { counter.fetch_add(1); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  REQUIRE(timer.scheduleAfter(std::chrono::milliseconds(50),
+                              [&counter]() { counter.fetch_add(1); }) != 0);
+  REQUIRE(waitFor([&]() { return counter.load() == 1; }, HANG_LIMIT));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50)); // a second firing would show
   REQUIRE(counter.load() == 1);
 
   // 2. Drain
@@ -369,8 +502,10 @@ TEST_CASE("TimerService lifecycle: Full cycle - Running → Draining → Stopped
   REQUIRE(timer.getState() == LifecycleState::Running);
 
   // 6. Verify it works after restart
-  timer.scheduleAfter(std::chrono::milliseconds(50), [&counter]() { counter.fetch_add(1); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  REQUIRE(timer.scheduleAfter(std::chrono::milliseconds(50),
+                              [&counter]() { counter.fetch_add(1); }) != 0);
+  REQUIRE(waitFor([&]() { return counter.load() == 2; }, HANG_LIMIT));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50)); // a second firing would show
   REQUIRE(counter.load() == 2);
 }
 
@@ -395,9 +530,8 @@ TEST_CASE("TimerService lifecycle: drain() from non-Running state fails", "[time
 
 TEST_CASE("TimerService lifecycle: Multiple timers drain correctly", "[timer][lifecycle][drain][multiple]")
 {
-  TimerService timer;
-
   std::atomic<int> completed{0};
+  TimerService timer;
 
   // Schedule 10 timers with quick callbacks
   for (int i = 0; i < 10; ++i)
@@ -409,9 +543,9 @@ TEST_CASE("TimerService lifecycle: Multiple timers drain correctly", "[timer][li
                         });
   }
 
-  // Drain with enough timeout for all timers to fire and execute
-  // Last timer fires at 50 + 9*20 = 230ms, so 2000ms is more than enough
-  auto result = timer.drain(2000);
+  // The last timer is due after 50 + 9*20 = 230 ms. The timeout is a limit against
+  // a hang: drain() returns when the last callback has run.
+  auto result = timer.drain(10000);
 
   REQUIRE(result.success == true);
   REQUIRE(completed.load() == 10);
@@ -423,57 +557,50 @@ TEST_CASE("TimerService lifecycle: Multiple timers drain correctly", "[timer][li
 
 TEST_CASE("TimerService lifecycle: Drain statistics accuracy", "[timer][lifecycle][drain][stats]")
 {
-  TimerService timer;
+  auto fired = std::make_shared<std::atomic<int>>(0);
+  auto timer = std::make_unique<TimerService>();
+  DrainWorker dw;
+  DrainWorkerGuard guard{dw, timer};
+  CallbackHold hold;
+  holdRunLoop(*timer, hold);
 
-  std::atomic<bool> timersCanFinish{false};
-
-  // Schedule 5 timers
-  for (int i = 0; i < 5; ++i)
+  // Four timers within the drain window and one far beyond it
+  for (int i = 0; i < 4; ++i)
   {
-    timer.scheduleAfter(std::chrono::milliseconds(50 + i * 10),
-                        [&]()
-                        {
-                          while (!timersCanFinish.load())
-                          {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                          }
-                        });
+    REQUIRE(timer->scheduleAfter(std::chrono::milliseconds(50 + i * 10),
+                                 [fired]() { fired->fetch_add(1); }) != 0);
   }
+  REQUIRE(timer->scheduleAfter(std::chrono::seconds(60), [fired]() { fired->fetch_add(1); }) != 0);
+  REQUIRE(timer->getInFlightCount() == 5);
 
-  // Wait for first timer to start
-  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  drainPending(*timer, hold, dw, 10000);
 
-  // Allow timers to finish
-  timersCanFinish.store(true);
-
-  // Drain
-  auto result = timer.drain(5000);
-
-  REQUIRE(result.success == true);
-  REQUIRE(result.drainStats.has_value());
-
-  auto& stats = result.drainStats.value();
-  INFO("inFlightAtStart: " << stats.inFlightAtStart);
-  INFO("completed: " << stats.completed);
-  INFO("remaining: " << stats.remaining);
-
-  // All timers should complete
+  REQUIRE(dw.result().success == true);
+  REQUIRE(dw.result().drainStats.has_value());
+  const auto &stats = dw.result().drainStats.value();
+  REQUIRE(stats.inFlightAtStart == 5);
+  REQUIRE(stats.cancelled == 1);
+  REQUIRE(stats.completed == 4);
   REQUIRE(stats.remaining == 0);
+  REQUIRE(fired->load() == 4);
 }
 
 TEST_CASE("TimerService lifecycle: Cancel scheduled timer before drain", "[timer][lifecycle][cancel]")
 {
-  TimerService timer;
-
   std::atomic<int> counter{0};
+  TimerService timer;
+  CallbackHold hold;
 
-  // Schedule a timer
+  // The run loop is blocked, so the timer is still pending when it is cancelled.
+  // Its delay stays far below the drain timeout: a timer that cancel() missed
+  // would fire during the drain.
+  holdRunLoop(timer, hold);
   auto id = timer.scheduleAfter(std::chrono::milliseconds(100), [&counter]() { counter.fetch_add(1); });
   REQUIRE(id != 0);
 
   // Cancel it
-  bool canceled = timer.cancel(id);
-  REQUIRE(canceled == true);
+  REQUIRE(timer.cancel(id) == true);
+  hold.release();
 
   // Drain
   auto result = timer.drain(5000);
@@ -495,192 +622,43 @@ TEST_CASE("TimerService lifecycle: Cancel scheduled timer before drain", "[timer
 // concurrent stop() truncates the run loop while it waits.
 // ══════════════════════════════════════════════════════════════════════════
 
-namespace
-{
-/// Runs timer.drain(timeoutMs) on a worker thread joined with a bounded wait.
-/// Under the UNFIXED code drain(0) hangs forever with an active periodic; the
-/// bounded wait turns that into a test FAILURE rather than a suite hang. On a
-/// detected hang the worker is left detached (still blocked inside drain), so a
-/// hang-sensitive caller MUST leak its TimerService (never destroy it while the
-/// worker is inside drain) — see requireDrainedOrLeak.
-struct BoundedDrain
-{
-  bool completed{false};
-  LifecycleResult result;
-};
-
-BoundedDrain runBoundedDrain(TimerService &timer, std::uint32_t timeoutMs,
-                             std::chrono::milliseconds bound)
-{
-  auto prom = std::make_shared<std::promise<LifecycleResult>>();
-  auto fut = prom->get_future();
-  std::thread worker([&timer, timeoutMs, prom]() { prom->set_value(timer.drain(timeoutMs)); });
-
-  BoundedDrain out;
-  if (fut.wait_for(bound) == std::future_status::ready)
-  {
-    out.completed = true;
-    out.result = fut.get();
-    worker.join();
-  }
-  else
-  {
-    out.completed = false;
-    worker.detach(); // caller must leak `timer`
-  }
-  return out;
-}
-
-/// If the drain hung, leak the heap TimerService (its worker is still blocked
-/// inside drain, so it must never be destroyed) and FAIL. Otherwise a no-op.
-void requireDrainedOrLeak(BoundedDrain &bd, std::unique_ptr<TimerService> &timer, const char *what)
-{
-  if (!bd.completed)
-  {
-    timer.release(); // worker still inside drain(0) — leak, do not destroy
-    FAIL(what);
-  }
-}
-
-/// Runs drain() on a worker and signals `returned` (release) once it returns,
-/// storing the result. Used by the mid-execution cases that cannot use
-/// runBoundedDrain (they must observe the "did not return yet" state before
-/// releasing the callback). The result/flag live in a heap State owned by a
-/// shared_ptr captured BY VALUE into the worker lambda (never `this`), so a
-/// detached worker after a non-permanent hang writes only to still-live memory.
-struct DrainWorker
-{
-  struct State
-  {
-    std::atomic<bool> returned{false};
-    LifecycleResult result;
-  };
-  std::shared_ptr<State> state{std::make_shared<State>()};
-  std::thread worker;
-
-  void start(TimerService &timer, std::uint32_t timeoutMs)
-  {
-    auto st = state; // shared_ptr copy — keeps State alive for a detached worker
-    worker = std::thread(
-      [st, &timer, timeoutMs]()
-      {
-        LifecycleResult r = timer.drain(timeoutMs);
-        st->result = r;
-        st->returned.store(true, std::memory_order_release);
-      });
-  }
-
-  bool returnedNow() const { return state->returned.load(std::memory_order_acquire); }
-  const LifecycleResult &result() const { return state->result; }
-
-  bool waitReturned(std::chrono::milliseconds bound) const
-  {
-    auto deadline = std::chrono::steady_clock::now() + bound;
-    while (!state->returned.load(std::memory_order_acquire))
-    {
-      if (std::chrono::steady_clock::now() >= deadline)
-      {
-        return false;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    return true;
-  }
-};
-
-/// RAII safety net for a DrainWorker driving a heap TimerService: on scope exit
-/// (including an assertion-failure unwind) it joins the worker if drain has
-/// returned, otherwise it detaches the worker and LEAKS the TimerService so the
-/// still-blocked worker never touches freed memory. This prevents std::terminate
-/// (a joinable thread destroyed during unwind) and a TimerService UAF. The
-/// worker's DrainWorker::State is heap-owned via shared_ptr, so it too survives
-/// a detach. The only stack state a detached worker could reference is a timer
-/// handler's captures — safe here because in every hang-eligible case no such
-/// handler is runnable at leak time (cases 2/2b release the callback before any
-/// hang; case 9's one-shot never fires and stop() joins the run loop first).
-struct DrainWorkerGuard
-{
-  DrainWorker &dw;
-  std::unique_ptr<TimerService> &timer;
-  ~DrainWorkerGuard()
-  {
-    if (dw.waitReturned(std::chrono::seconds(3)))
-    {
-      if (dw.worker.joinable())
-      {
-        dw.worker.join();
-      }
-    }
-    else
-    {
-      dw.worker.detach();
-      timer.release(); // leak: worker still inside drain
-    }
-  }
-};
-} // namespace
-
 // (1) DISCRIMINATING: a long-interval periodic must not delay drain(0). A fix
 // that only stops re-arming (leaving the live record uncancelled) would block
-// up to one interval — the 2s bound would trip and FAIL.
+// up to one interval — the bound of 10 s would trip and FAIL. The median over
+// several runs shows that drain(0) returns at once.
 TEST_CASE("TimerService drain(0): terminates promptly with a long-interval periodic",
           "[timer][lifecycle][drain][periodic][zero]")
 {
-  auto timer = std::make_unique<TimerService>();
-  std::atomic<int> fires{0};
-  auto id = timer->schedulePeriodic(std::chrono::seconds(30), [&fires]() { fires.fetch_add(1); });
-  REQUIRE(id != 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  auto fires = std::make_shared<std::atomic<int>>(0);
+  std::vector<double> drainMs;
+  for (int run = 0; run < MEASURED_RUNS; ++run)
+  {
+    INFO("run " << run);
+    auto timer = std::make_unique<TimerService>();
+    auto id = timer->schedulePeriodic(std::chrono::seconds(30), [fires]() { fires->fetch_add(1); });
+    REQUIRE(id != 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-  auto t0 = std::chrono::steady_clock::now();
-  auto bd = runBoundedDrain(*timer, 0, std::chrono::milliseconds(2000));
-  auto elapsed = std::chrono::steady_clock::now() - t0;
+    auto t0 = std::chrono::steady_clock::now();
+    auto bd = runBoundedDrain(*timer, 0);
+    drainMs.push_back(toMs(std::chrono::steady_clock::now() - t0));
 
-  requireDrainedOrLeak(bd, timer, "drain(0) hung with an active long-interval periodic (unfixed TM3)");
-  REQUIRE(bd.result.success == true);
-  REQUIRE(bd.result.drainStats.has_value());
-  REQUIRE(bd.result.drainStats->remaining == 0);
-  REQUIRE(elapsed < std::chrono::milliseconds(500)); // << 30s interval
-  REQUIRE(fires.load() == 0);                        // never fired
+    requireDrainedOrLeak(bd, timer,
+                         "drain(0) hung with an active long-interval periodic (unfixed TM3)");
+    REQUIRE(bd.result.success == true);
+    REQUIRE(bd.result.drainStats.has_value());
+    REQUIRE(bd.result.drainStats->remaining == 0);
+    REQUIRE(fires->load() == 0); // never fired
+  }
+  CHECK(medianOf(drainMs) < 500.0); // << 30s interval
 }
 
 // (2) NON-VACUOUS requirement (b), ONE-SHOT: drain(0) must not return while a
-// one-shot callback is executing. Heap timer + DrainWorkerGuard so an
-// assertion-failure unwind can never std::terminate or UAF.
+// one-shot callback is executing.
 TEST_CASE("TimerService drain(0): waits for an in-flight one-shot callback",
           "[timer][lifecycle][drain][inflight][zero]")
 {
-  auto timer = std::make_unique<TimerService>();
-  std::promise<void> entered;
-  std::atomic<bool> release{false};
-  std::atomic<bool> handlerDone{false};
-
-  auto id = timer->scheduleAfter(std::chrono::milliseconds(10),
-                                 [&]()
-                                 {
-                                   entered.set_value();
-                                   while (!release.load(std::memory_order_acquire))
-                                   {
-                                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                                   }
-                                   handlerDone.store(true, std::memory_order_release);
-                                 });
-  REQUIRE(id != 0);
-  entered.get_future().wait(); // handler is now executing
-
-  DrainWorker dw;
-  dw.start(*timer, 0);
-  DrainWorkerGuard guard{dw, timer};
-
-  // Must NOT return while the callback is blocked.
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
-  REQUIRE(dw.returnedNow() == false);
-  REQUIRE(handlerDone.load() == false);
-
-  release.store(true, std::memory_order_release);
-  REQUIRE(dw.waitReturned(std::chrono::seconds(2)) == true);
-  REQUIRE(dw.result().success == true);
-  REQUIRE(handlerDone.load() == true);
+  checkDrainWaitsForCallback(0);
 }
 
 // (2b) NON-VACUOUS requirement (b), PERIODIC mid-execution: drain(0) must wait
@@ -689,57 +667,49 @@ TEST_CASE("TimerService drain(0): waits for an in-flight one-shot callback",
 TEST_CASE("TimerService drain(0): waits for an in-flight periodic and stops further fires",
           "[timer][lifecycle][drain][inflight][periodic][zero]")
 {
+  auto fires = std::make_shared<std::atomic<int>>(0);
   auto timer = std::make_unique<TimerService>();
-  std::promise<void> entered;
-  std::atomic<bool> release{false};
-  std::atomic<int> fires{0};
-
+  DrainWorker dw;
+  DrainWorkerGuard guard{dw, timer};
+  CallbackHold hold;
   auto id = timer->schedulePeriodic(std::chrono::milliseconds(20),
-                                    [&]()
+                                    [fires, block = hold.blocker()]()
                                     {
-                                      int n = fires.fetch_add(1) + 1;
-                                      if (n == 1)
-                                      {
-                                        entered.set_value();
-                                        while (!release.load(std::memory_order_acquire))
-                                        {
-                                          std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                                        }
-                                      }
+                                      fires->fetch_add(1);
+                                      block();
                                     });
   REQUIRE(id != 0);
-  entered.get_future().wait(); // periodic handler mid-execution on first fire
+  REQUIRE(waitFor([&]() { return hold.entered(); }, HANG_LIMIT)); // the first fire is executing
 
-  DrainWorker dw;
   dw.start(*timer, 0);
-  DrainWorkerGuard guard{dw, timer};
+  REQUIRE(waitFor([&]() { return timer->getState() == LifecycleState::Draining; }, HANG_LIMIT));
 
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   REQUIRE(dw.returnedNow() == false);
 
-  release.store(true, std::memory_order_release);
-  REQUIRE(dw.waitReturned(std::chrono::seconds(2)) == true);
+  hold.release();
+  REQUIRE(dw.waitReturned(HANG_LIMIT));
   REQUIRE(dw.result().success == true);
 
-  int firesAtReturn = fires.load();
+  int firesAtReturn = fires->load();
   std::this_thread::sleep_for(std::chrono::milliseconds(100)); // > several intervals
-  REQUIRE(fires.load() == firesAtReturn);                      // no fire after drain
+  REQUIRE(fires->load() == firesAtReturn);                     // no fire after drain
 }
 
 // (3) Pending one-shot fires naturally under drain(0) and is NOT cancelled.
 TEST_CASE("TimerService drain(0): pending one-shot fires naturally, not cancelled",
           "[timer][lifecycle][drain][oneshot][zero]")
 {
+  auto fired = std::make_shared<std::atomic<bool>>(false);
   auto timer = std::make_unique<TimerService>();
-  std::atomic<bool> fired{false};
   auto id = timer->scheduleAfter(std::chrono::milliseconds(200),
-                                 [&fired]() { fired.store(true, std::memory_order_release); });
+                                 [fired]() { fired->store(true, std::memory_order_release); });
   REQUIRE(id != 0);
 
-  auto bd = runBoundedDrain(*timer, 0, std::chrono::seconds(2));
+  auto bd = runBoundedDrain(*timer, 0);
   requireDrainedOrLeak(bd, timer, "drain(0) hung with a pending one-shot");
   REQUIRE(bd.result.success == true);
-  REQUIRE(fired.load() == true); // fired naturally
+  REQUIRE(fired->load() == true); // fired naturally
   REQUIRE(bd.result.drainStats.has_value());
   REQUIRE(bd.result.drainStats->cancelled == 0); // nothing cancelled
 }
@@ -749,13 +719,14 @@ TEST_CASE("TimerService drain(0): pending one-shot fires naturally, not cancelle
 TEST_CASE("TimerService drain(0): concurrent with a firing periodic (race)",
           "[timer][lifecycle][drain][periodic][race][zero]")
 {
+  auto fires = std::make_shared<std::atomic<int>>(0);
   auto timer = std::make_unique<TimerService>();
-  std::atomic<int> fires{0};
-  auto id = timer->schedulePeriodic(std::chrono::milliseconds(5), [&fires]() { fires.fetch_add(1); });
+  auto id = timer->schedulePeriodic(std::chrono::milliseconds(5),
+                                    [fires]() { fires->fetch_add(1); });
   REQUIRE(id != 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(30)); // fire a few times first
 
-  auto bd = runBoundedDrain(*timer, 0, std::chrono::seconds(2));
+  auto bd = runBoundedDrain(*timer, 0);
   requireDrainedOrLeak(bd, timer, "drain(0) hung racing a firing periodic");
   REQUIRE(bd.result.success == true);
   REQUIRE(bd.result.drainStats.has_value());
@@ -763,34 +734,41 @@ TEST_CASE("TimerService drain(0): concurrent with a firing periodic (race)",
 }
 
 // (5) MIXED + fire-count discriminator: a predicate-only "drainable" fix would
-// return fast but leave the periodic FIRING; assert the fire-count is constant
-// after drain returns (proves real cancellation), the one-shot still fired, and
-// the naturally-completing one-shot is counted in `completed`.
+// return fast but leave the periodic FIRING; assert that the periodic never fires
+// (proves real cancellation), the one-shot still fired, and the
+// naturally-completing one-shot is counted in `completed`. Both timers are
+// pending when drain(0) counts, so all numbers are exact.
 TEST_CASE("TimerService drain(0): mixed periodic + one-shot, periodic truly stops",
           "[timer][lifecycle][drain][mixed][zero]")
 {
+  auto pfires = std::make_shared<std::atomic<int>>(0);
+  auto oneShotFired = std::make_shared<std::atomic<bool>>(false);
   auto timer = std::make_unique<TimerService>();
-  std::atomic<int> pfires{0};
-  std::atomic<bool> oneShotFired{false};
-  auto pid = timer->schedulePeriodic(std::chrono::milliseconds(20), [&pfires]() { pfires.fetch_add(1); });
+  DrainWorker dw;
+  DrainWorkerGuard guard{dw, timer};
+  CallbackHold hold;
+  holdRunLoop(*timer, hold);
+  auto pid = timer->schedulePeriodic(std::chrono::milliseconds(20),
+                                     [pfires]() { pfires->fetch_add(1); });
   auto oid = timer->scheduleAfter(std::chrono::milliseconds(50),
-                                  [&oneShotFired]() { oneShotFired.store(true, std::memory_order_release); });
+                                  [oneShotFired]() { oneShotFired->store(true); });
   REQUIRE(pid != 0);
   REQUIRE(oid != 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-  auto bd = runBoundedDrain(*timer, 0, std::chrono::seconds(2));
-  requireDrainedOrLeak(bd, timer, "drain(0) hung with mixed periodic + one-shot");
-  REQUIRE(bd.result.success == true);
-  REQUIRE(bd.result.drainStats.has_value());
-  REQUIRE(bd.result.drainStats->cancelled == 1); // the periodic
-  REQUIRE(bd.result.drainStats->completed >= 1); // the naturally-fired one-shot
+  drainPending(*timer, hold, dw, 0);
 
-  int atReturn = pfires.load();
-  REQUIRE(oneShotFired.load() == true); // one-shot fired naturally
+  REQUIRE(dw.result().success == true);
+  REQUIRE(dw.result().drainStats.has_value());
+  const auto &stats = dw.result().drainStats.value();
+  REQUIRE(stats.inFlightAtStart == 2);
+  REQUIRE(stats.cancelled == 1); // the periodic
+  REQUIRE(stats.completed == 1); // the naturally-fired one-shot
+  REQUIRE(stats.remaining == 0);
+  REQUIRE(oneShotFired->load() == true); // one-shot fired naturally
+  REQUIRE(pfires->load() == 0);
 
   std::this_thread::sleep_for(std::chrono::milliseconds(200)); // several intervals
-  REQUIRE(pfires.load() == atReturn);                          // periodic really stopped
+  REQUIRE(pfires->load() == 0);                                // periodic really stopped
 }
 
 // (6) stop() REGRESSION: stop() auto-drains with a 5000ms budget (timeoutMs>0
@@ -798,8 +776,8 @@ TEST_CASE("TimerService drain(0): mixed periodic + one-shot, periodic truly stop
 TEST_CASE("TimerService stop(): cancels an active periodic (timeoutMs>0 path regression)",
           "[timer][lifecycle][stop][periodic]")
 {
-  TimerService timer;
   std::atomic<int> fires{0};
+  TimerService timer;
   auto id = timer.schedulePeriodic(std::chrono::milliseconds(20), [&fires]() { fires.fetch_add(1); });
   REQUIRE(id != 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -824,7 +802,7 @@ TEST_CASE("TimerService drain(0): DrainStats accounting for a cancelled periodic
   REQUIRE(id != 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-  auto bd = runBoundedDrain(*timer, 0, std::chrono::seconds(2));
+  auto bd = runBoundedDrain(*timer, 0);
   requireDrainedOrLeak(bd, timer, "drain(0) hung (stats case)");
   REQUIRE(bd.result.success == true);
   REQUIRE(bd.result.drainStats.has_value());
@@ -845,7 +823,7 @@ TEST_CASE("TimerService drain(0) then stop() from Draining terminates cleanly",
   REQUIRE(id != 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-  auto bd = runBoundedDrain(*timer, 0, std::chrono::seconds(2));
+  auto bd = runBoundedDrain(*timer, 0);
   requireDrainedOrLeak(bd, timer, "drain(0) hung (drain-then-stop case)");
   REQUIRE(bd.result.success == true);
   REQUIRE(bd.result.newState == LifecycleState::Draining);
@@ -857,31 +835,36 @@ TEST_CASE("TimerService drain(0) then stop() from Draining terminates cleanly",
 
 // (9) H-1 regression: a concurrent stop() while drain(0) is BLOCKED on a
 // pending (not-yet-due) one-shot must not hang the drain(0) caller. Under the
-// unfixed drainDone (no !_running escape) drain(0) waits forever because the
-// run-loop shutdown fires only DUE timers, so `remaining` never reaches 0.
+// unfixed drainDone (no escape when the run loop has exited) drain(0) waits
+// forever because the run-loop shutdown fires only DUE timers, so `remaining`
+// never reaches 0.
 TEST_CASE("TimerService drain(0): concurrent stop() unblocks a drain waiting on a pending one-shot",
           "[timer][lifecycle][drain][stop][shutdown][zero]")
 {
+  auto fired = std::make_shared<std::atomic<bool>>(false);
   auto timer = std::make_unique<TimerService>();
-  std::atomic<bool> fired{false};
-  auto id = timer->scheduleAfter(std::chrono::milliseconds(300),
-                                 [&fired]() { fired.store(true, std::memory_order_release); });
+  DrainWorker dw;
+  DrainWorkerGuard guard{dw, timer};
+  auto id = timer->scheduleAfter(std::chrono::seconds(60), [fired]() { fired->store(true); });
   REQUIRE(id != 0);
 
-  DrainWorker dw;
-  dw.start(*timer, 0);        // blocks on the pending one-shot (remaining == 1)
-  DrainWorkerGuard guard{dw, timer};
+  dw.start(*timer, 0); // blocks on the pending one-shot (remaining == 1)
+  REQUIRE(waitFor([&]() { return timer->getState() == LifecycleState::Draining; }, HANG_LIMIT));
 
   std::this_thread::sleep_for(std::chrono::milliseconds(50)); // let drain(0) park in the wait
   REQUIRE(dw.returnedNow() == false);
 
-  auto sres = timer->stop();  // concurrent stop() must wake the blocked drain(0)
+  auto sres = timer->stop(); // concurrent stop() must wake the blocked drain(0)
 
   // FAILS (hangs -> bounded wait trips) under the unfixed code.
-  REQUIRE(dw.waitReturned(std::chrono::seconds(2)) == true);
+  REQUIRE(dw.waitReturned(HANG_LIMIT));
   REQUIRE(sres.success == true);
   // drain(0) was truncated by shutdown, not completed -> success == false.
   REQUIRE(dw.result().success == false);
+  REQUIRE(dw.result().drainStats.has_value());
+  REQUIRE(dw.result().drainStats->inFlightAtStart == 1);
+  REQUIRE(dw.result().drainStats->remaining == 1);
+  REQUIRE(fired->load() == false);
 
   // M-1 guard: the service must be genuinely Stopped and refuse new timers.
   // Before this fix, a drain-timeout restore left _accepting==true,
@@ -899,15 +882,16 @@ TEST_CASE("TimerService drain(0): concurrent stop() unblocks a drain waiting on 
 TEST_CASE("TimerService drain(N): cancels an active periodic without a final fire",
           "[timer][lifecycle][drain][periodic][timeout]")
 {
-  TimerService timer;
   std::atomic<int> fires{0};
+  TimerService timer;
   auto id = timer.schedulePeriodic(std::chrono::milliseconds(20), [&fires]() { fires.fetch_add(1); });
   REQUIRE(id != 0);
   // Let it arm but not necessarily fire; its next fire is within the drain
-  // window (20ms << 1000ms), i.e. the near-term case the old code let fire.
+  // window (20 ms << 10 s), i.e. the near-term case the old code let fire. The
+  // timeout is a limit against a hang: drain() also waits for a running callback.
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-  auto result = timer.drain(1000);
+  auto result = timer.drain(10000);
   REQUIRE(result.success == true);
   REQUIRE(result.drainStats.has_value());
   REQUIRE(result.drainStats->remaining == 0);
@@ -926,27 +910,29 @@ TEST_CASE("TimerService drain(N): cancels an active periodic without a final fir
 // (stop() forcing _accepting=false at the terminal transition) this left
 // Stopped + _accepting==true, silently accepting timers onto a dead run loop.
 // NOTE: intentionally slow (~5s) — the restore path is only reachable when
-// stop()'s hardcoded 5000ms drain budget is exceeded by an in-flight handler.
+// stop()'s hardcoded 5000ms drain budget is exceeded by an in-flight handler. The
+// handler waits for the warning that stop() logs after the timeout.
 TEST_CASE("TimerService stop(): Stopped implies not-accepting even when the stop-drain times out",
           "[timer][lifecycle][stop][slow]")
 {
-  TimerService timer;
-  std::atomic<bool> handlerRan{false};
-  // Fires ~immediately, then blocks past stop()'s 5000ms drain budget so
-  // stop()'s internal drain times out and takes the restore path.
+  auto logger = std::make_shared<StopDrainFailedLogger>();
+  std::atomic<bool> started{false};
+  std::atomic<bool> sawTimeout{false};
+  TimerService timer(TimerServiceConfig{}, logger);
   auto id = timer.scheduleAfter(std::chrono::milliseconds(10),
-                                [&handlerRan]()
+                                [&]()
                                 {
-                                  std::this_thread::sleep_for(std::chrono::milliseconds(5200));
-                                  handlerRan.store(true, std::memory_order_release);
+                                  started.store(true);
+                                  sawTimeout.store(
+                                    waitFor([&]() { return logger->seen.load(); }, 3 * HANG_LIMIT));
                                 });
   REQUIRE(id != 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(30)); // ensure it is in-flight
+  REQUIRE(waitFor([&]() { return started.load(); }, HANG_LIMIT));
 
-  auto result = timer.stop(); // internal drain(5000) times out on the slow handler
+  auto result = timer.stop(); // internal drain(5000) times out on the blocked handler
+  REQUIRE(sawTimeout.load() == true); // the drain timed out, and stop() joined the run loop
   REQUIRE(result.success == true);
   REQUIRE(result.newState == LifecycleState::Stopped);
-  REQUIRE(handlerRan.load() == true); // stop() joined the run loop (handler finished)
 
   // The terminal invariant: Stopped => not accepting. A regression that leaves
   // _accepting==true would let these schedules succeed onto a dead run loop.
@@ -1030,13 +1016,12 @@ template <typename Fn> std::string captureStdout(Fn &&fn)
 TEST_CASE("TimerService null logger: 2-arg ctor survives construct/fire/stop",
           "[timer][lifecycle][logger][null]")
 {
-  TimerService timer(TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
   std::atomic<bool> fired{false};
+  TimerService timer(TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
   auto id = timer.scheduleAfter(std::chrono::milliseconds(20),
                                 [&fired]() { fired.store(true, std::memory_order_release); });
   REQUIRE(id != 0);
-  REQUIRE(iora::test::waitFor([&]() { return fired.load(std::memory_order_acquire); },
-                            std::chrono::milliseconds(1000)));
+  REQUIRE(waitFor([&]() { return fired.load(std::memory_order_acquire); }, HANG_LIMIT));
   auto r = timer.stop();
   REQUIRE(r.success == true);
 }
@@ -1053,17 +1038,16 @@ TEST_CASE("TimerService null logger: 2-arg ctor survives construct/fire/stop",
 TEST_CASE("TimerService null logger: setLogger(nullptr) is cross-thread safe",
           "[timer][lifecycle][logger][null][setlogger]")
 {
+  std::atomic<bool> fired{false};
   TimerServiceConfig cfg;
   cfg.enableDetailedLogging = true; // extra (caller-thread) _logger reads; not the cross-thread edge
   TimerService timer(cfg);          // starts with a valid default logger
   timer.setLogger(std::shared_ptr<TimerLogger>{}); // install null -> normalized to substitute
 
-  std::atomic<bool> fired{false};
   auto id = timer.scheduleAfter(std::chrono::milliseconds(20),
                                 [&fired]() { fired.store(true, std::memory_order_release); });
   REQUIRE(id != 0);
-  REQUIRE(iora::test::waitFor([&]() { return fired.load(std::memory_order_acquire); },
-                            std::chrono::milliseconds(1000)));
+  REQUIRE(waitFor([&]() { return fired.load(std::memory_order_acquire); }, HANG_LIMIT));
   // stop() forces the run-loop thread's "loop finished" loggerSnapshot()->info()
   // read strictly after setLogger(nullptr).
   auto r = timer.stop();
@@ -1092,18 +1076,12 @@ TEST_CASE("TimerService null logger: handleError paths are null-safe",
 TEST_CASE("TimerService null logger: periodic fire/cancel/stop is null-safe",
           "[timer][lifecycle][logger][null][periodic]")
 {
-  TimerService timer(TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
   std::atomic<int> fires{0};
+  TimerService timer(TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
   auto id = timer.schedulePeriodic(std::chrono::milliseconds(20),
                                    [&fires]() { fires.fetch_add(1, std::memory_order_release); });
   REQUIRE(id != 0);
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
-  while (fires.load(std::memory_order_acquire) < 1 &&
-         std::chrono::steady_clock::now() < deadline)
-  {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  REQUIRE(fires.load(std::memory_order_acquire) >= 1);
+  REQUIRE(waitFor([&]() { return fires.load(std::memory_order_acquire) >= 1; }, HANG_LIMIT));
   REQUIRE(timer.cancel(id) == true);
   auto r = timer.stop();
   REQUIRE(r.success == true);
@@ -1128,15 +1106,14 @@ TEST_CASE("TimerService null logger: drain/stop/resetStats are null-safe",
 TEST_CASE("TimerServicePool null logger: children get a non-null substitute",
           "[timer][lifecycle][logger][null][pool]")
 {
+  std::atomic<bool> fired{false};
   TimerServicePool pool(2, TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
   REQUIRE(pool.size() == 2);
-  std::atomic<bool> fired{false};
   auto &svc = pool.getService();
   auto id = svc.scheduleAfter(std::chrono::milliseconds(20),
                               [&fired]() { fired.store(true, std::memory_order_release); });
   REQUIRE(id != 0);
-  REQUIRE(iora::test::waitFor([&]() { return fired.load(std::memory_order_acquire); },
-                            std::chrono::milliseconds(1000)));
+  REQUIRE(waitFor([&]() { return fired.load(std::memory_order_acquire); }, HANG_LIMIT));
   pool.stop(); // _logger->info(...) at both ends — null-safe via substitute
 }
 
@@ -1162,12 +1139,11 @@ TEST_CASE("TimerService null logger: substitute is silent (with positive control
   std::string nullOut = captureStdout(
     []()
     {
-      TimerService timer(TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
       std::atomic<bool> fired{false};
+      TimerService timer(TimerServiceConfig{}, std::shared_ptr<TimerLogger>{});
       timer.scheduleAfter(std::chrono::milliseconds(10),
                           [&fired]() { fired.store(true, std::memory_order_release); });
-      (void)iora::test::waitFor([&]() { return fired.load(std::memory_order_acquire); },
-                            std::chrono::milliseconds(1000));
+      (void)waitFor([&]() { return fired.load(std::memory_order_acquire); }, HANG_LIMIT);
       auto r = timer.stop();
       REQUIRE(r.success == true);
     });
