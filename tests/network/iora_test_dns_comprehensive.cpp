@@ -2210,8 +2210,10 @@ TEST_CASE_METHOD(DnsTestFixture, "CR-I2: start() on a running client leaves an o
 {
   startServer();
   server().addRecord({"slow.restart.test", "A", "192.0.2.3", 3600});
+  // Longer than the client's timeout of 1 s: stop() waits for that timer, so an earlier answer
+  // would also arrive with a start() that stops the client first.
   MockDnsServer::QueryConfig slow;
-  slow.delay = std::chrono::milliseconds(400);
+  slow.delay = std::chrono::milliseconds(1300);
   server().configureQuery("slow.restart.test", slow);
 
   auto answers = std::make_shared<std::promise<std::size_t>>();
