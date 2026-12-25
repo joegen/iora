@@ -17,6 +17,7 @@
 #include "MockDnsServer.hpp"
 #include "dns_transport_test_access.hpp"
 #include "iora_test_net_utils.hpp"
+#include "test_helpers.hpp"
 #include "iora/network/dns/dns_cache.hpp"
 #include "iora/network/dns/dns_resolver.hpp"
 #include "iora/network/dns/dns_transport.hpp"
@@ -2237,20 +2238,11 @@ TEST_CASE_METHOD(DnsTestFixture, "CR-I3: a start() that fails returns false and 
   client().stop();
 
   bool started = true;
-  bool threw = false;
   {
     testnet::NoFileLimitGuard limit;
     REQUIRE(limit.exhaust());
-    try
-    {
-      started = client().start();
-    }
-    catch (...)
-    {
-      threw = true;
-    }
+    CHECK_NOTHROW(started = client().start());
   }
-  CHECK_FALSE(threw);
   CHECK_FALSE(started);
 
   REQUIRE(client().start());
@@ -2292,17 +2284,21 @@ TEST_CASE_METHOD(DnsTestFixture, "CR-I5: start() returns false when the client d
                             seen->called = true;
                           });
 
-    bool asked = false;
-    for (int i = 0; i < 300 && !asked; ++i)
-    {
-      const auto log = server().getQueryLog();
-      asked = std::any_of(log.begin(), log.end(), [](const std::string &entry)
-                          { return entry.find("silent.restart.test") != std::string::npos; });
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    REQUIRE(asked);
+    REQUIRE(iora::test::waitFor(
+      [this]
+      {
+        const auto log = server().getQueryLog();
+        return std::any_of(log.begin(), log.end(), [](const std::string &entry)
+                           { return entry.find("silent.restart.test") != std::string::npos; });
+      }));
 
-    REQUIRE(completesWithin(std::chrono::seconds(5), [dnsClient] { dnsClient->stop(); }));
+    // The function gives its reference back before it reports, so the test stays the last owner.
+    REQUIRE(completesWithin(std::chrono::seconds(5),
+                            [client = dnsClient]() mutable
+                            {
+                              client->stop();
+                              client.reset();
+                            }));
     CHECK(seen->called);
     CHECK(seen->failed);
     CHECK_FALSE(seen->started);

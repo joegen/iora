@@ -41,6 +41,7 @@
 #include "MockDnsServer.hpp"
 #include "iora_test_net_utils.hpp"
 #include "dns_transport_test_access.hpp" // shared white-box seam (SM-M1) + completesWithin
+#include "test_helpers.hpp"
 
 #include "iora/network/dns/dns_message.hpp"
 #include "iora/network/dns/dns_types.hpp"
@@ -823,22 +824,16 @@ TEST_CASE("CR-I4: a DnsClient restarts while another thread asks questions",
   const auto oneMore = [](const std::atomic<int> &count)
   {
     const int before = count.load(std::memory_order_relaxed);
-    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (count.load(std::memory_order_relaxed) == before)
-    {
-      if (std::chrono::steady_clock::now() > limit)
-      {
-        return false;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
+    return iora::test::yieldUntil([&] { return count.load(std::memory_order_relaxed) != before; });
   };
 
   for (int round = 1; round <= 20; ++round)
   {
     CAPTURE(round);
     REQUIRE(oneMore(answers));
+    // stop() meets an open question: the server has it, and its answer needs 5 ms.
+    const auto asked = server.getStats().udpQueries;
+    REQUIRE(iora::test::yieldUntil([&] { return server.getStats().udpQueries != asked; }));
     client.stop();
     REQUIRE(oneMore(returns)); // the question of the old run has ended
     REQUIRE(client.start());

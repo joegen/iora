@@ -227,6 +227,8 @@ public:
   ///         at the same moment, or if this client was moved from.
   /// \warning Do not call stop() in a DNS timeout callback and then start(): start() returns true,
   ///          but no DNS timeout and no repeated question works any more.
+  /// \warning start() waits while another thread is in stop(), and stop() waits for running DNS
+  ///          callbacks. Do not call start() while you hold a lock that a DNS callback takes.
   bool start()
   {
     if (!_transport)
