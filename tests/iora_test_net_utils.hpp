@@ -17,6 +17,7 @@
 #include <string>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <system_error>
@@ -693,6 +694,44 @@ inline bool tlsCertFileReadable(const std::string &certFile)
   std::fclose(cf);
   return true;
 }
+
+/// Restores RLIMIT_NOFILE on scope exit.
+struct NoFileLimitGuard
+{
+  rlimit saved{};
+  bool active{false};
+
+  /// Lower the soft limit to the lowest free descriptor number, so the process's
+  /// next descriptor allocation fails with EMFILE.
+  bool exhaust()
+  {
+    if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
+    {
+      return false;
+    }
+    const int lowestFree = ::dup(STDERR_FILENO);
+    if (lowestFree < 0)
+    {
+      return false;
+    }
+    ::close(lowestFree);
+    rlimit lim = saved;
+    lim.rlim_cur = static_cast<rlim_t>(lowestFree);
+    active = ::setrlimit(RLIMIT_NOFILE, &lim) == 0;
+    return active;
+  }
+
+  void restore()
+  {
+    if (active)
+    {
+      ::setrlimit(RLIMIT_NOFILE, &saved);
+      active = false;
+    }
+  }
+
+  ~NoFileLimitGuard() { restore(); }
+};
 
 } // namespace testnet
 

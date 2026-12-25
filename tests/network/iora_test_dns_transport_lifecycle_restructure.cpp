@@ -44,6 +44,7 @@
 
 #include "iora/network/dns/dns_message.hpp"
 #include "iora/network/dns/dns_types.hpp"
+#include "iora/network/dns_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -749,4 +750,98 @@ TEST_CASE("dns lifecycle: H resurrect keeps exactly one live cleanup sweeper (de
   t->stop();
   CHECK(LA::isStopped(*t));
   CHECK(LA::cleanupThreadCount(*t) == 0); // the live sweeper joined/exited on stop
+}
+
+// =============================================================================
+// DnsClient: start() after stop() while another thread asks questions
+// =============================================================================
+
+TEST_CASE("CR-I4: a DnsClient restarts while another thread asks questions",
+          "[dns][lifecycle][running][client-restart]")
+{
+  // First use of the logger on the main thread, and no log lock that orders the two threads.
+  struct LevelGuard
+  {
+    iora::core::Logger::Level saved{iora::core::Logger::getLevel()};
+    LevelGuard() { iora::core::Logger::setLevel(iora::core::Logger::Level::Fatal); }
+    ~LevelGuard() { iora::core::Logger::setLevel(saved); }
+  } levelGuard;
+
+  const std::uint16_t port = testnet::getFreePortUdpTcp();
+  MockDnsServer::Config serverConfig;
+  serverConfig.udpPort = port;
+  serverConfig.tcpPort = port;
+  MockDnsServer server(serverConfig);
+  REQUIRE(server.start());
+  server.addRecord({"asked.restart.test", "A", "192.0.2.6", 3600});
+  MockDnsServer::QueryConfig slow;
+  slow.delay = std::chrono::milliseconds(5);
+  server.configureQuery("asked.restart.test", slow);
+
+  DnsConfig config;
+  config.setServers({"127.0.0.1:" + std::to_string(port)});
+  config.enableCache = false;
+  config.timeout = std::chrono::milliseconds(200);
+  config.retryCount = 1;
+  config.initialRetryDelay = std::chrono::milliseconds(50);
+  iora::network::DnsClient client(config);
+
+  std::atomic<bool> done{false};
+  std::atomic<int> answers{0};
+  std::atomic<int> returns{0};
+  std::thread asker(
+    [&]
+    {
+      while (!done.load(std::memory_order_relaxed))
+      {
+        try
+        {
+          if (!client.resolveA("asked.restart.test").empty())
+          {
+            answers.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        catch (...)
+        {
+        }
+        returns.fetch_add(1, std::memory_order_relaxed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+  struct AskerGuard
+  {
+    std::atomic<bool> &done;
+    std::thread &thread;
+    ~AskerGuard()
+    {
+      done = true;
+      thread.join();
+    }
+  } askerGuard{done, asker};
+
+  // True when the count has grown after this call began.
+  const auto oneMore = [](const std::atomic<int> &count)
+  {
+    const int before = count.load(std::memory_order_relaxed);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (count.load(std::memory_order_relaxed) == before)
+    {
+      if (std::chrono::steady_clock::now() > limit)
+      {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  for (int round = 1; round <= 20; ++round)
+  {
+    CAPTURE(round);
+    REQUIRE(oneMore(answers));
+    client.stop();
+    REQUIRE(oneMore(returns)); // the question of the old run has ended
+    REQUIRE(client.start());
+  }
+  REQUIRE(oneMore(answers));
 }

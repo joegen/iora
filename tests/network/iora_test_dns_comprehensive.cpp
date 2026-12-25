@@ -15,6 +15,7 @@
 #include <catch2/catch.hpp>
 
 #include "MockDnsServer.hpp"
+#include "dns_transport_test_access.hpp"
 #include "iora_test_net_utils.hpp"
 #include "iora/network/dns/dns_cache.hpp"
 #include "iora/network/dns/dns_resolver.hpp"
@@ -23,8 +24,10 @@
 #include "iora/network/dns_client.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <random>
 #include <thread>
 #include <utility>
@@ -2170,5 +2173,146 @@ TEST_CASE_METHOD(DnsTestFixture,
     {
       CHECK(t.transport != ServiceType::SIPS_TLS);
     }
+  }
+}
+
+// =============================================================================
+// START AFTER STOP
+// =============================================================================
+
+TEST_CASE_METHOD(DnsTestFixture, "CR-I1: start() after stop() resolves again and keeps the cache",
+                 "[dns][client-restart]")
+{
+  startServer();
+  server().addRecord({"first.restart.test", "A", "192.0.2.1", 3600});
+  REQUIRE(client().resolveA("first.restart.test") == std::vector<std::string>{"192.0.2.1"});
+
+  for (int round = 1; round <= 2; ++round)
+  {
+    CAPTURE(round);
+    const std::string name = "new" + std::to_string(round) + ".restart.test";
+    server().addRecord({name, "A", "192.0.2.2", 3600});
+
+    client().stop();
+    CHECK_THROWS_AS(client().resolveA(name), DnsTransportException);
+
+    REQUIRE(client().start());
+    CHECK(client().resolveA(name) == std::vector<std::string>{"192.0.2.2"});
+
+    const auto asked = server().getStats().udpQueries;
+    CHECK(client().resolveA("first.restart.test") == std::vector<std::string>{"192.0.2.1"});
+    CHECK(server().getStats().udpQueries == asked);
+  }
+}
+
+TEST_CASE_METHOD(DnsTestFixture, "CR-I2: start() on a running client leaves an open question alone",
+                 "[dns][client-restart]")
+{
+  startServer();
+  server().addRecord({"slow.restart.test", "A", "192.0.2.3", 3600});
+  MockDnsServer::QueryConfig slow;
+  slow.delay = std::chrono::milliseconds(400);
+  server().configureQuery("slow.restart.test", slow);
+
+  auto answers = std::make_shared<std::promise<std::size_t>>();
+  auto answered = answers->get_future();
+  client().queryAsync(DnsQuestion("slow.restart.test", DnsType::A, DnsClass::IN),
+                      [answers](const DnsResult &result, const std::exception_ptr &error)
+                      { answers->set_value(error ? 0 : result.a_records.size()); });
+  REQUIRE(answered.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+
+  CHECK(client().start());
+
+  REQUIRE(answered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  CHECK(answered.get() == 1);
+}
+
+TEST_CASE_METHOD(DnsTestFixture, "CR-I3: a start() that fails returns false and can be repeated",
+                 "[dns][client-restart]")
+{
+  startServer();
+  server().addRecord({"later.restart.test", "A", "192.0.2.4", 3600});
+  client().stop();
+
+  bool started = true;
+  bool threw = false;
+  {
+    testnet::NoFileLimitGuard limit;
+    REQUIRE(limit.exhaust());
+    try
+    {
+      started = client().start();
+    }
+    catch (...)
+    {
+      threw = true;
+    }
+  }
+  CHECK_FALSE(threw);
+  CHECK_FALSE(started);
+
+  REQUIRE(client().start());
+  CHECK(client().resolveA("later.restart.test") == std::vector<std::string>{"192.0.2.4"});
+}
+
+TEST_CASE_METHOD(DnsTestFixture, "CR-I5: start() returns false when the client does not run",
+                 "[dns][client-restart]")
+{
+  startServer();
+  DnsConfig config;
+  config.setServers({"127.0.0.1:" + std::to_string(port())});
+  config.timeout = std::chrono::milliseconds(1000);
+  auto dnsClient = std::make_shared<DnsClient>(config);
+
+  SECTION("in a DNS callback while stop() runs")
+  {
+    MockDnsServer::QueryConfig silent;
+    silent.shouldTimeout = true;
+    server().configureQuery("silent.restart.test", silent);
+    server().addRecord({"after.restart.test", "A", "192.0.2.5", 3600});
+
+    struct Seen
+    {
+      std::atomic<bool> called{false};
+      std::atomic<bool> failed{false};
+      std::atomic<bool> started{true};
+    };
+    auto seen = std::make_shared<Seen>();
+    std::weak_ptr<DnsClient> weakClient = dnsClient;
+    dnsClient->queryAsync(DnsQuestion("silent.restart.test", DnsType::A, DnsClass::IN),
+                          [seen, weakClient](const DnsResult &, const std::exception_ptr &error)
+                          {
+                            seen->failed = error != nullptr;
+                            if (auto locked = weakClient.lock())
+                            {
+                              seen->started = locked->start();
+                            }
+                            seen->called = true;
+                          });
+
+    bool asked = false;
+    for (int i = 0; i < 300 && !asked; ++i)
+    {
+      const auto log = server().getQueryLog();
+      asked = std::any_of(log.begin(), log.end(), [](const std::string &entry)
+                          { return entry.find("silent.restart.test") != std::string::npos; });
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(asked);
+
+    REQUIRE(completesWithin(std::chrono::seconds(5), [dnsClient] { dnsClient->stop(); }));
+    CHECK(seen->called);
+    CHECK(seen->failed);
+    CHECK_FALSE(seen->started);
+
+    REQUIRE(dnsClient->start());
+    CHECK(dnsClient->resolveA("after.restart.test") == std::vector<std::string>{"192.0.2.5"});
+  }
+
+  SECTION("after it was moved from")
+  {
+    DnsClient target(std::move(*dnsClient));
+    CHECK_FALSE(dnsClient->start());
+    CHECK(target.start());
   }
 }

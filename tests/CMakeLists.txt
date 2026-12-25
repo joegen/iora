@@ -361,6 +361,7 @@ endif()
 foreach(_teardown_race_test
         network::iora_test_tcp_engine_teardown_race
         network::iora_test_udp_engine_teardown_race
+        network::iora_test_dns_transport_lifecycle_restructure
         service::iora_test_plugin_drain
         web::test_channels_concurrency)
     if(TEST ${_teardown_race_test})
