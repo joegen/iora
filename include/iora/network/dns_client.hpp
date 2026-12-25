@@ -219,9 +219,31 @@ public:
     stop();
   }
 
-  /// \brief Start the DNS client (compatibility method)
-  /// \return Always returns true - transport is started in constructor
-  bool start() { return true; }
+  /// \brief Start the DNS client again after stop(). Does nothing while it runs. The
+  ///        configuration and the cache are kept.
+  /// \return true if the client was running when this was checked. false if it could not start
+  ///         (the reason is logged), if a DNS callback calls this while stop() is in progress (on a
+  ///         DNS thread, or on the thread that called stop()), if another thread stopped the client
+  ///         at the same moment, or if this client was moved from.
+  /// \warning Do not call stop() in a DNS timeout callback and then start(): start() returns true,
+  ///          but no DNS timeout and no repeated question works any more.
+  bool start()
+  {
+    if (!_transport)
+    {
+      return false;
+    }
+    try
+    {
+      _transport->start();
+    }
+    catch (const std::exception &e)
+    {
+      iora::core::Logger::error("DnsClient: start failed: " + std::string(e.what()));
+      return false;
+    }
+    return _transport->isRunning();
+  }
 
   /// \brief Stop the DNS client and its transport threads
   void stop()
