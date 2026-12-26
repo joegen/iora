@@ -65,7 +65,9 @@
 #include "iora/network/name_resolver.hpp"
 #include "iora/network/sockaddr_utils.hpp"
 #include "iora/network/transport_types.hpp"
+#include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h> // X509_CHECK_FLAG_*, X509_VERIFY_PARAM_set_hostflags/set1_ip_asc (M-A)
@@ -183,6 +185,10 @@ public:
         TransportErrorInfo{TransportError::Config, "already running"});
     }
 
+    // Closed until the end of a good start: a reload of the run before ends first (its
+    // exchange finds the queue closed), and a new one is refused.
+    setTlsReloadOpen(false);
+
     // Reopen the command queue (a prior stop()->shutdownDrain() set this true to
     // reject post-teardown enqueues — see DD-5). A fresh _eventFd is created
     // below, so the queue accepts commands again for this run.
@@ -191,7 +197,8 @@ public:
     // enqueue during start/restart). So the brief interval between this reset
     // (_cmdsClosed=false) and the _eventFd recreation below — where the queue is
     // open but _eventFd is still -1 from the prior shutdownDrain — is not
-    // reachable by a concurrent enqueuer.
+    // reachable by a concurrent enqueuer. The one call that may run beside start() is
+    // reloadTlsCertificates(): setTlsReloadOpen() above keeps it out.
     {
       std::lock_guard<std::mutex> g(_cmdMutex);
       _cmdsClosed = false;
@@ -322,7 +329,30 @@ public:
       return StartResult::err(lastError());
     }
 
+    setTlsReloadOpen(true);
     return StartResult::ok();
+  }
+
+  /// \brief See Transport::reloadTlsCertificates(). Never calls onError and never changes
+  /// lastError().
+  TlsReloadResult reloadTlsCertificates() override
+  {
+    TlsReloadLog log;
+    TlsReloadResult result = reloadTlsLocked(log);
+    // A log handler is user code: only now, without the mutex.
+    if (!log.refusal.empty())
+    {
+      IORA_LOG_WARN("TLS certificate not reloaded, the old one stays in use: " << log.refusal);
+    }
+    if (!log.server.empty())
+    {
+      IORA_LOG_INFO("TLS certificate reloaded (server): " << log.server);
+    }
+    if (!log.client.empty())
+    {
+      IORA_LOG_INFO("TLS certificate reloaded (client): " << log.client);
+    }
+    return result;
   }
 
   /// \brief Stop I/O thread and release resources.
@@ -4403,6 +4433,220 @@ private:
     return cert != nullptr && ::X509_cmp_time(::X509_get0_notAfter(cert), nullptr) <= 0;
   }
 
+  /// What the engine remembers of the certificate of one context. leafPem is empty without one.
+  struct TlsCertValues
+  {
+    std::chrono::system_clock::time_point notAfter{};
+    std::string leafPem;
+    std::string chainPem;
+
+    bool operator==(const TlsCertValues &other) const
+    {
+      return leafPem == other.leafPem && chainPem == other.chainPem;
+    }
+  };
+
+  struct TlsCertsInUse
+  {
+    TlsCertValues server;
+    TlsCertValues client;
+  };
+
+  struct TlsContexts
+  {
+    SslCtxPtr server;
+    SslCtxPtr client;
+  };
+
+  /// Log texts of one reload, written after _tlsReloadMutex is free. Empty: no line.
+  struct TlsReloadLog
+  {
+    std::string refusal;
+    std::string server;
+    std::string client;
+  };
+
+  static std::string certToPem(X509 *cert)
+  {
+    std::unique_ptr<BIO, decltype(&::BIO_free)> out(::BIO_new(::BIO_s_mem()), &::BIO_free);
+    if (!out || ::PEM_write_bio_X509(out.get(), cert) != 1)
+    {
+      throw std::bad_alloc();
+    }
+    char *data = nullptr;
+    const long size = ::BIO_get_mem_data(out.get(), &data);
+    return std::string(data, static_cast<std::size_t>(size));
+  }
+
+  /// An end date that cannot be parsed gives the epoch; one that the clock type cannot hold
+  /// (RFC 5280 uses the year 9999 for "no end") gives its largest value.
+  static std::chrono::system_clock::time_point certNotAfter(const X509 *cert)
+  {
+    using Clock = std::chrono::system_clock;
+    std::tm parts{};
+    if (::ASN1_TIME_to_tm(::X509_get0_notAfter(cert), &parts) != 1)
+    {
+      return Clock::time_point{};
+    }
+    const std::time_t seconds = ::timegm(&parts);
+    return seconds >= Clock::to_time_t(Clock::time_point::max()) ? Clock::time_point::max()
+                                                               : Clock::from_time_t(seconds);
+  }
+
+  static std::string utcText(std::chrono::system_clock::time_point when)
+  {
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(when);
+    std::tm parts{};
+    ::gmtime_r(&seconds, &parts);
+    char text[32];
+    return std::string(text, std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S UTC", &parts));
+  }
+
+  static TlsCertValues certValues(const SslCtxPtr &ctx)
+  {
+    TlsCertValues values;
+    X509 *leaf = ctx ? ::SSL_CTX_get0_certificate(ctx.get()) : nullptr;
+    if (leaf == nullptr)
+    {
+      return values;
+    }
+    values.notAfter = certNotAfter(leaf);
+    values.leafPem = certToPem(leaf);
+    STACK_OF(X509) *chain = nullptr;
+    ::SSL_CTX_get0_chain_certs(ctx.get(), &chain);
+    for (int i = 0; i < sk_X509_num(chain); ++i)
+    {
+      values.chainPem += certToPem(sk_X509_value(chain, i));
+    }
+    return values;
+  }
+
+  static TlsReloadInfo reloadInfo(const TlsCertsInUse &certs, bool changed)
+  {
+    const TlsCertValues &shown = certs.server.leafPem.empty() ? certs.client : certs.server;
+    return TlsReloadInfo{changed, shown.notAfter, shown.leafPem};
+  }
+
+  static std::string reloadedText(const std::string &file, const TlsCertValues &now,
+                                  const TlsCertValues &before)
+  {
+    return file + ", valid until " + utcText(now.notAfter) + " (before: " +
+           utcText(before.notAfter) + ")";
+  }
+
+  /// The reason to refuse a certificate that is not in use yet, or an empty string.
+  static std::string newCertProblem(const SslCtxPtr &ctx, const TlsCertValues &now,
+                                    const TlsCertValues &before, const char *side,
+                                    const std::string &file)
+  {
+    if (now.leafPem == before.leafPem)
+    {
+      return {};
+    }
+    if (certHasEnded(ctx.get()))
+    {
+      return std::string(side) + " certificate has ended: " + file;
+    }
+    if (::X509_cmp_time(::X509_get0_notBefore(::SSL_CTX_get0_certificate(ctx.get())), nullptr) >= 0)
+    {
+      return std::string(side) + " certificate is not valid yet: " + file;
+    }
+    return {};
+  }
+
+  void setTlsReloadOpen(bool open)
+  {
+    std::lock_guard<std::mutex> g(_tlsReloadMutex);
+    _tlsReloadOpen = open;
+  }
+
+  TlsReloadResult reloadTlsLocked(TlsReloadLog &log)
+  {
+    const auto refuse = [&log](const std::string &reason)
+    {
+      log.refusal = reason;
+      return TlsReloadResult::err(TransportErrorInfo{TransportError::Config, reason});
+    };
+
+    std::lock_guard<std::mutex> g(_tlsReloadMutex);
+    if (!_tlsReloadOpen || !_running.load())
+    {
+      return TlsReloadResult::err(
+        TransportErrorInfo{TransportError::Config, "engine not running"});
+    }
+
+    ::ERR_clear_error();
+    std::string problem;
+    auto contexts = std::make_shared<TlsContexts>();
+    if (usesServerTls())
+    {
+      contexts->server = buildServerCtx(problem);
+    }
+    if (problem.empty() && usesClientTls())
+    {
+      contexts->client = buildClientCtx(problem);
+    }
+    // The caller's thread may use OpenSSL too: leave it no errors of ours.
+    ::ERR_clear_error();
+    if (!problem.empty())
+    {
+      return refuse(problem);
+    }
+
+    TlsCertsInUse now{certValues(contexts->server), certValues(contexts->client)};
+    if (now.server.leafPem.empty() && now.client.leafPem.empty())
+    {
+      return TlsReloadResult::err(
+        TransportErrorInfo{TransportError::Config, "no certificate on this engine"});
+    }
+    // Before the date checks: the certificate in use is never refused.
+    const bool serverChanged = !(now.server == _tlsInUse.server);
+    const bool clientChanged = !(now.client == _tlsInUse.client);
+    if (!serverChanged && !clientChanged)
+    {
+      return TlsReloadResult::ok(reloadInfo(_tlsInUse, false));
+    }
+
+    problem = newCertProblem(contexts->server, now.server, _tlsInUse.server, "server",
+                             _config.serverTls.certFile);
+    if (problem.empty())
+    {
+      problem = newCertProblem(contexts->client, now.client, _tlsInUse.client, "client",
+                               _config.clientTls.certFile);
+    }
+    if (!problem.empty())
+    {
+      return refuse(problem);
+    }
+
+    TlsReloadInfo info = reloadInfo(now, true);
+    TlsReloadLog done;
+    if (serverChanged)
+    {
+      done.server = reloadedText(_config.serverTls.certFile, now.server, _tlsInUse.server);
+    }
+    if (clientChanged)
+    {
+      done.client = reloadedText(_config.clientTls.certFile, now.client, _tlsInUse.client);
+    }
+    // The closure is the only owner: after the swap it frees the old contexts on the I/O
+    // thread, and if it is never queued, the new ones here.
+    std::function<void()> exchange = [this, contexts = std::move(contexts)]
+    {
+      _sslSrv.swap(contexts->server);
+      _sslCli.swap(contexts->client);
+    };
+    if (!runOnIoThread(std::move(exchange)))
+    {
+      return TlsReloadResult::err(
+        TransportErrorInfo{TransportError::ShuttingDown, "exchange not queued"});
+    }
+    // Queued, so it will happen: nothing below allocates memory.
+    _tlsInUse = std::move(now);
+    log = std::move(done);
+    return TlsReloadResult::ok(std::move(info));
+  }
+
   bool initTls()
   {
     std::string problem;
@@ -4429,6 +4673,8 @@ private:
       err(TransportError::Config, problem);
       return false;
     }
+    // Without _tlsReloadMutex: start() has closed the reload.
+    _tlsInUse = TlsCertsInUse{certValues(_sslSrv), certValues(_sslCli)};
     return true;
   }
 
@@ -4481,10 +4727,14 @@ private:
   // The _eventFd wakeup ::write is a wakeup only, NEVER the synchronizer; do not
   // replace _cmds/_cmdMutex with a lock-free queue or an atomic flag without
   // re-establishing this edge.
-  // The ONE nesting edge into a leaf is the post gate:
+  // There are TWO nesting edges into a leaf:
   //   - gate->m -> _cmdMutex: the resolver continuation (blockingIoPool thread)
   //     calls runOnIoThread while holding _postGuard->m (makeResolveContinuation);
   //     shutdownDrain takes gate->m in its own section, never with _cmdMutex held.
+  //   - _tlsReloadMutex -> _cmdMutex: reloadTlsCertificates() calls runOnIoThread while
+  //     holding _tlsReloadMutex. No other engine lock is taken under it and no user code
+  //     runs under it. The I/O thread NEVER takes _tlsReloadMutex: a reload holds it
+  //     while it reads files. start() takes it twice, briefly; stop() never.
   // TimerService edges: the engine calls TimerService::scheduleAfter/cancel (its
   // internal mutex) from the I/O thread with NO engine lock held; timer callbacks
   // run on the TimerService thread without that mutex and take only _cmdMutex
@@ -4495,6 +4745,8 @@ private:
   //     Transport::connectSync holds syncMutex across engine->connect().
   //   - iora_sip _connectionMutex -> _sessionRwMutex, released, then _cmdMutex
   //     (sequential): SipTransport calls connect()/send() under _connectionMutex.
+  //   - iora_sip _lifecycleBarrier -> _tlsReloadMutex: SipTransportManager calls
+  //     start() under the barrier. Its reload does not take the barrier.
   //   No engine lock is ever held while a caller's lock is acquired, so these
   //   edges cannot close a cycle.
   // - _cbMutex protects callback copies (copy-then-invoke: acquired/released
@@ -4551,9 +4803,14 @@ private:
   std::atomic<ListenerId> _nextListenerId{1};
 
   // TLS contexts and per-instance ALPN preference
+  // While the engine runs, only the I/O thread reads or exchanges the two pointers. A
+  // context that has made SSL objects is never changed: a reload builds new ones.
   SslCtxPtr _sslSrv;
   SslCtxPtr _sslCli;
   std::vector<unsigned char> _alpnPref;
+  std::mutex _tlsReloadMutex;  // puts reloads in order; see the lock order above
+  bool _tlsReloadOpen{false};  // guarded by _tlsReloadMutex; true from the end of start()
+  TlsCertsInUse _tlsInUse;     // guarded by _tlsReloadMutex; initTls() fills it while closed
 
   // Sticky fatal (for start/init failures)
   mutable std::mutex _fatalMx;

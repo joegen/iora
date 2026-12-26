@@ -9,7 +9,9 @@
 #include "iora_test_net_utils.hpp"
 #include "tls_test_support.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -231,4 +233,158 @@ TEST_CASE("T15 ALPN: the server selects by its own order", "[tls][reload][alpn]"
     CHECK(selectedAlpn(client).empty());
   }
   client.closeClean();
+}
+
+namespace
+{
+/// The files of one certificate pair that the server and the client side of an engine share.
+void putPair(const TestPki::Leaf &files, const std::string &certPem, const std::string &keyPem)
+{
+  files.certFile->replace(certPem);
+  files.keyFile->replace(keyPem);
+}
+
+/// One connection of a bare client: handshake, "ping" and its echo. Returns the certificate of
+/// the server, or an empty string when any step failed. For threads: no assertion of Catch2.
+std::string inboundCertOnce(::SSL_CTX *ctx, std::uint16_t port)
+{
+  testnet::ScopedFd fd(testnet::connectLoopbackTcp(port, 10));
+  if (fd.get() < 0) { return {}; }
+  std::unique_ptr<SSL, decltype(&::SSL_free)> ssl(::SSL_new(ctx), &::SSL_free);
+  ::SSL_set_fd(ssl.get(), fd.get());
+  char echo[4];
+  if (::SSL_connect(ssl.get()) != 1 || ::SSL_write(ssl.get(), "ping", 4) != 4 ||
+      ::SSL_read(ssl.get(), echo, sizeof(echo)) != 4)
+  {
+    return {};
+  }
+  const std::string cert = peerCertPem(ssl.get());
+  ::SSL_shutdown(ssl.get());
+  return cert;
+}
+
+/// One connection of the engine: handshake, "ping" and its echo, so that the other side has
+/// finished its handshake too.
+bool outboundOnce(Transport &transport, std::uint16_t port)
+{
+  const auto sid = transport.connectSync("127.0.0.1", port, TlsMode::Client, 10s);
+  if (!sid.isOk()) { return false; }
+  char echo[4];
+  std::size_t length = sizeof(echo);
+  const bool echoed = transport.setReadMode(sid.value(), ReadMode::Sync) &&
+                      transport.sendSync(sid.value(), iora::core::BufferView(
+                        reinterpret_cast<const std::uint8_t *>("ping"), 4), 10s).isOk() &&
+                      transport.receiveSync(sid.value(), echo, length, 10s).isOk();
+  transport.close(sid.value());
+  return echoed;
+}
+} // namespace
+
+TEST_CASE("T6 reloads beside connections in both directions", "[tls][reload][threads]")
+{
+  constexpr int kClientsPerDirection = 4;
+  constexpr int kHandshakes = 200;
+  constexpr int kReloads = 100;
+
+  TestPki pki;
+  const auto one = pki.leaf("iora-one", {"DNS:iora-one"});
+  const auto two = pki.leaf("iora-two", {"DNS:iora-two"});
+  const auto files = pki.leaf("iora-files", {"DNS:iora-files"});
+  const auto other = pki.leaf("iora-other", {"DNS:iora-other", "IP:127.0.0.1"});
+  const std::string certs[2] = {toPemCert(one->cert.get()), toPemCert(two->cert.get())};
+  const std::string keys[2] = {toPemKey(one->key.get()), toPemKey(two->key.get())};
+  putPair(*files, certs[0], keys[0]);
+
+  RecordingTlsPeer peer(*other, pki.caFile->path);
+  auto transport = Transport::tcp(dualRoleConfig(pki, *files, *files));
+  Transport *raw = transport.get();
+  transport->onData([raw](SessionId sid, iora::core::BufferView data,
+                          std::chrono::steady_clock::time_point) { raw->send(sid, data); });
+  REQUIRE(transport->start().isOk());
+  const std::uint16_t port = testnet::addLoopbackListeners(*transport, SOCK_STREAM, TlsMode::Server);
+
+  std::vector<std::unique_ptr<BareTlsClient>> clients;
+  for (int i = 0; i < kClientsPerDirection; ++i)
+  {
+    clients.push_back(std::make_unique<BareTlsClient>(i % 2 == 0 ? TLS1_2_VERSION : TLS1_3_VERSION,
+                                                      other.get()));
+  }
+
+  // The counters are relaxed and the logger is set up now, so that the test itself does not
+  // put the reloads and the I/O thread in order.
+  IORA_LOG_INFO("T6 starts its threads");
+  std::atomic<bool> stop{false};
+  std::atomic<int> handshakes{0}, reloads{0}, failedInbound{0}, failedOutbound{0}, wrongAnswers{0};
+  std::atomic<int> inboundSeen[2] = {{0}, {0}};
+  std::atomic<int> unknownInbound{0};
+  std::vector<std::thread> threads;
+  const auto add = [](std::atomic<int> &counter) { counter.fetch_add(1, std::memory_order_relaxed); };
+  const auto running = [&] { return !stop.load(std::memory_order_relaxed); };
+
+  for (const auto &client : clients)
+  {
+    threads.emplace_back(
+      [&, ctx = client->ctx.get()]
+      {
+        while (running())
+        {
+          const std::string cert = inboundCertOnce(ctx, port);
+          add(cert.empty() ? failedInbound : handshakes);
+          if (cert == certs[0]) { add(inboundSeen[0]); }
+          else if (cert == certs[1]) { add(inboundSeen[1]); }
+          else if (!cert.empty()) { add(unknownInbound); }
+        }
+      });
+    threads.emplace_back(
+      [&]
+      {
+        while (running()) { add(outboundOnce(*raw, peer.port()) ? handshakes : failedOutbound); }
+      });
+  }
+  threads.emplace_back(
+    [&]
+    {
+      for (int next = 1; running(); next = 1 - next)
+      {
+        putPair(*files, certs[next], keys[1 - next]);
+        if (raw->reloadTlsCertificates().isOk()) { add(wrongAnswers); }
+        putPair(*files, certs[next], keys[next]);
+        const auto good = raw->reloadTlsCertificates();
+        if (!good.isOk() || !good.value().changed || good.value().leafPem != certs[next])
+        {
+          add(wrongAnswers);
+        }
+        reloads.fetch_add(2, std::memory_order_relaxed);
+      }
+    });
+
+  const auto outboundSeen = [&](const std::string &cert)
+  {
+    const auto seen = peer.clientCerts();
+    return std::count(seen.begin(), seen.end(), cert);
+  };
+  const bool enough = waitFor(
+    [&]
+    {
+      return handshakes.load(std::memory_order_relaxed) >= kHandshakes &&
+             reloads.load(std::memory_order_relaxed) >= kReloads && inboundSeen[0] > 0 &&
+             inboundSeen[1] > 0 && outboundSeen(certs[0]) > 0 && outboundSeen(certs[1]) > 0;
+    },
+    60s);
+  stop = true;
+  for (std::thread &thread : threads) { thread.join(); }
+  transport->stop();
+
+  CAPTURE(handshakes.load(), reloads.load(), inboundSeen[0].load(), inboundSeen[1].load());
+  CHECK(enough);
+  CHECK(failedInbound.load() == 0);
+  CHECK(failedOutbound.load() == 0);
+  CHECK(wrongAnswers.load() == 0);
+  CHECK(unknownInbound.load() == 0);
+  CHECK(peer.refused() == 0);
+  CHECK(outboundSeen(certs[0]) + outboundSeen(certs[1]) ==
+        static_cast<long>(peer.clientCerts().size()));
+  WARN("T6: " << handshakes.load() << " handshakes, " << reloads.load() << " reloads; inbound "
+              << inboundSeen[0].load() << "/" << inboundSeen[1].load() << ", outbound "
+              << outboundSeen(certs[0]) << "/" << outboundSeen(certs[1]));
 }
