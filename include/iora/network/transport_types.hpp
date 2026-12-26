@@ -561,6 +561,13 @@ struct TransportConfig
     int count{3};
   } tcpKeepalive;
 
+  /// \brief TCP/TLS sessions only: close the connection when sent data stays without an ACK, or
+  /// the peer keeps its receive window closed, for this long (TCP_USER_TIMEOUT). count()==0 (the
+  /// default) leaves the kernel default, about 15 minutes or more. While it is set, the kernel
+  /// ignores tcpKeepalive.count: an idle connection closes when a probe is unanswered and this
+  /// time has passed, so keep tcpKeepalive.idle + 2 * tcpKeepalive.interval below it.
+  std::chrono::milliseconds tcpUserTimeout{0};
+
   /// \brief Maximum concurrent sessions; 0 means unlimited.
   ///
   /// Enforced by BOTH the UDP and TCP/TLS engines. Accepted and outgoing sessions
@@ -643,7 +650,10 @@ struct TransportConfig
     c.idleTimeout = std::chrono::seconds(3600);
     c.enableTcpNoDelay = true;
     c.tcpKeepalive.enable = true;
-    c.tcpKeepalive.idle = 120;
+    // Three unanswered probes fit into the user timeout, so one lost probe closes nothing.
+    c.tcpKeepalive.idle = 10;
+    c.tcpKeepalive.interval = 4;
+    c.tcpUserTimeout = std::chrono::seconds(20);
     c.maxPendingSyncOps = 64;
     c.defaultSyncTimeout = std::chrono::milliseconds(32000);
     c.dscpValue = 24; // CS3 call-signaling (Cisco QoS convention; note RFC 4594 proper

@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 1.23 |
-| **Date** | 2026-12-26 |
+| **Version** | 1.24 |
+| **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/network/transport.hpp` |
 | **Namespace** | `iora::network` |
@@ -41,6 +41,7 @@
 | 1.21 | 2026-12-20 | **Server-side client-certificate name check** (tracker 2026-12-20-1). New `TlsConfig` fields `verifyPeerNames` and `verifyPeerNameFlags` (server role only). When `serverTls.verifyPeerNames` is set, an accepted TLS connection succeeds only if the client certificate matches one of the names; otherwise the handshake fails and the close message ends with `(client certificate: <reason>)`. Invalid lists fail `start()` with a `Config` error. §7.4 documents the rule. |
 | 1.22 | 2026-12-23 | **`maxSessions` also refuses outgoing TCP/TLS connects** (tracker 2026-09-16-2). Until now the TCP engine applied the limit only to accepted connections, although outgoing ones counted too. At the limit `connect()` now ends with one `onClose(ResourceLimit, "session cap reached")`, as on UDP, and one `onError`; no socket is created. Accepted and outgoing sessions share one count. Nothing changes with the default `0`. A program that sets `maxSessions` on a TCP/TLS transport and also connects out must size it for both. The code table in §3.5 now lists `ResourceLimit` and `NotConnected`. Corrected: §4.2 and the send-validation row of §9 said that only TCP accepts a send before `onConnect`. |
 | 1.23 | 2026-12-26 | **A running transport takes a renewed TLS certificate** (tracker 2026-12-26-18). New `Transport::reloadTlsCertificates()` with `TlsReloadInfo`/`TlsReloadResult` (§2.5, §6.3, §7.4, §8.2, §8.3): new connections use the new certificate, open connections go on, a bad file changes nothing. **ALPN repaired:** the server now answers with exactly one name, chosen by its own order, and ends the handshake when no name is common (§7.4). Corrected: `verifyPeerNames` are set again on each new server context, not only in `start()`. |
+| 1.24 | 2026-12-27 | **A silently dropped SIP connection is found in seconds** (tracker 2026-12-26-17). New field `tcpUserTimeout` (`TCP_USER_TIMEOUT`, off by default; §7.2). `forSipTcp()` sets it to 20 s, with `tcpKeepalive.idle` 10 (was 120) and `tcpKeepalive.interval` 4 (was 10) (§7.6). `tcpKeepalive.count` has no effect while the new field is set. |
 
 ---
 
@@ -320,7 +321,7 @@ struct TransportErrorInfo
 | `Connect` | The TCP connect phase failed (refused, unreachable, reset, or any peer/network/timer-driven close before TCP-established; `sysErrno` is always non-zero); a connect timeout carries `sysErrno` `ETIMEDOUT` and the message `"Connect timeout"`. An immediate refusal reads `"Connection refused to host:port - ..."`, an immediate `ENETUNREACH`/`EHOSTUNREACH` `"Connection failed to host:port - ..."` |
 | `TLSHandshake` | TLS handshake failure, or any peer/network/timer-driven close during the handshake. Client role: `sysErrno != 0` <=> transport abort (`ETIMEDOUT` = handshake timeout; `ECONNRESET`/`EPIPE`/other socket errno; `ECONNABORTED` = EOF without an alert), `sysErrno == 0` <=> TLS-protocol failure (alert incl. `close_notify`, verify or certificate failure). Server role (accepted sessions): always `sysErrno` `0` |
 | `TLSIO` | TLS read/write error |
-| `PeerClosed` | Remote peer closed the connection |
+| `PeerClosed` | Remote peer closed the connection, or the kernel gave it up because nothing was acknowledged (`sysErrno` is normally `ETIMEDOUT`, or the last network error of the connection such as `EHOSTUNREACH`; see `tcpUserTimeout`, §7.2). A read or write that meets this error first reports `Socket` or `TLSIO` with the same `sysErrno` |
 | `WriteBackpressure` | Write-queue overflow. TCP/TLS always close the session; UDP closes only when `closeOnBackpressure` is true. TCP/TLS setup-phase overflow closes at setup completion with `sysErrno` `ENOBUFS` (zero bytes sent, buffered requests discarded -- failover-safe); an established overflow carries `0` |
 | `Config` | Configuration error (also returned by `lastError()` when the transport is uninitialized) |
 | `GCClosed` | Closed by the GC safety net (idle/age); never relabelled, even for a TCP session still in setup (only the connect/handshake deadlines, which the GC also applies to an unarmed timer, report `Connect`/`TLSHandshake`) |
@@ -855,9 +856,10 @@ All fields are members of `TransportConfig` (`transport_types.hpp`). `std::chron
 | `enableHighResolutionTimers` | `bool` | `true` | Sub-second timer precision. |
 | `listenBacklog` | `int` | `256` | `listen()` backlog. |
 | `tcpKeepalive.enable` | `bool` | `false` | Enable TCP keepalive probes (TCP only). |
-| `tcpKeepalive.idle` | `int` | `60` | Seconds before the first probe. |
+| `tcpKeepalive.idle` | `int` | `60` | Seconds without traffic before the first probe. The kernel sends no probe while sent data waits for its ACK, so keepalive alone does not find a dead connection that still has something to send; see `tcpUserTimeout`. |
 | `tcpKeepalive.interval` | `int` | `10` | Seconds between probes. |
-| `tcpKeepalive.count` | `int` | `3` | Unanswered probes before close. |
+| `tcpKeepalive.count` | `int` | `3` | Unanswered probes before close. The kernel ignores it while `tcpUserTimeout` is set. |
+| `tcpUserTimeout` | `std::chrono::milliseconds` | `0` | TCP/TLS sessions only (`TCP_USER_TIMEOUT`): close the session when sent data stays without an ACK, or the peer keeps its receive window closed, for this long. `0` leaves the kernel default (about 15 minutes or more). While it is set, an idle connection closes when a keepalive probe is unanswered and this time has passed since the last packet from the peer arrived (data or an ACK, so an answered probe starts the time again). So keep `tcpKeepalive.idle + 2 * tcpKeepalive.interval` below it; otherwise one lost probe can close a healthy connection. A value below `connectTimeout` also ends a connect to a silent address earlier. |
 | `maxSessions` | `std::size_t` | `0` | Max concurrent sessions; `0` = unlimited. **Enforced by both engines**; accepted and outgoing sessions share one count. At the cap the TCP engine closes an accepted fd (`onError(Accept)`), and an outgoing `connect()` ends with `onClose(ResourceLimit)`. On UDP a datagram from a new peer is dropped silently: no callback, no error, no log. It is the only bound on aggregate per-session receive memory, so `0` on a stream transport means the ceiling is the process fd limit. |
 
 ### 7.3 Sync operations
@@ -953,7 +955,7 @@ if (endDate < std::chrono::system_clock::now() + std::chrono::hours(24 * 10))
 
 | Preset | Protocol | Key settings |
 |--------|----------|-------------|
-| `forSipTcp()` | TCP | `idleTimeout=3600s`, `tcpNoDelay=true`, `keepalive.enable=true`, `keepalive.idle=120`, `maxPendingSyncOps=64`, `defaultSyncTimeout=32000ms`, `dscpValue=24` (CS3) |
+| `forSipTcp()` | TCP | `idleTimeout=3600s`, `tcpNoDelay=true`, `keepalive.enable=true`, `keepalive.idle=10`, `keepalive.interval=4`, `tcpUserTimeout=20s`, `maxPendingSyncOps=64`, `defaultSyncTimeout=32000ms`, `dscpValue=24` (CS3) |
 | `forSipUdp()` | UDP | `idleTimeout=32s`, `maxSessions=10000`, `maxPendingSyncOps=64`, `defaultSyncTimeout=500ms`, `dscpValue=24` (CS3). **Note:** the 32 s idle is below a typical INVITE ring on a wildcard bind — raise it per §3.14 limitation (1) for wildcard UDP SIP. |
 | `forHighThroughput()` | TCP | `batching.enabled=true`, `maxBatchSize=128`, `maxBatchDelay=200us`, `maxWriteQueue=4096`, `soRcvBuf=soSndBuf=262144` |
 | `forLowLatency()` | TCP | `batching.enabled=false`, `tcpNoDelay=true`, `useEdgeTriggered=true`, `maxWriteQueue=256` |

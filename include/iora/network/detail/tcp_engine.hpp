@@ -4132,6 +4132,11 @@ private:
       (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &_config.tcpKeepalive.interval, sizeof(int));
       (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &_config.tcpKeepalive.count, sizeof(int));
     }
+    if (_config.tcpUserTimeout.count() > 0)
+    {
+      const auto userTimeoutMs = static_cast<unsigned int>(_config.tcpUserTimeout.count());
+      (void)::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &userTimeoutMs, sizeof(userTimeoutMs));
+    }
     // Apply the configured DSCP mark to the DATA socket at creation (C1). Called
     // for every accepted server-peer fd and every connected client fd; 0 leaves
     // the default best-effort marking. This is the production path — the SIP

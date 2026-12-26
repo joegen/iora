@@ -6,6 +6,8 @@
 //   C4  sendSync: I/O-thread guard; false-success on a dead session fixed (CF-H1);
 //       Timeout + ShuttingDown + teardown-gate paths (via a deferred-completion
 //       engine, since the real engines complete synchronously) -- CF-M5.
+//   T-DC-2, T-DC-4  tcpUserTimeout and the keepalive values of forSipTcp are on both
+//       sockets, and the user timeout ends a session (tracker 2026-12-26-17)
 // C5 (ReadMode::Disabled fd-level suppression) is covered by the existing
 // "Disabled mode suppresses reads" case in iora_test_transport.cpp.
 
@@ -15,10 +17,12 @@
 #include "iora/network/transport_impl.hpp"
 #include "transport_test_seam.hpp"
 #include "iora_test_net_utils.hpp"
+#include "tcp_connect_test_fixtures.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +32,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -94,54 +99,64 @@ private:
   std::vector<std::pair<SessionId, SendCompleteCallback>> _pending;
 };
 
+// Connects a client to a server at `addr`, both with `cfg`, and hands the fds of the
+// connected and of the accepted socket to `check`.
+static void withConnectedSockets(const char *addr, const TransportConfig &cfg,
+                                 const std::function<void(int clientFd, int serverFd)> &check)
+{
+  const std::uint16_t port = testnet::getFreePortTCP();
+
+  auto sEng = std::make_unique<TcpEngine>(cfg);
+  TcpEngine *sEngRaw = sEng.get();
+  auto server = test::TransportEngineInjector::withEngine(std::move(sEng), cfg);
+  std::atomic<SessionId> serverSid{0};
+  server->onAccept([&](SessionId s, const TransportAddress &) { serverSid = s; });
+  REQUIRE(server->start().isOk());
+  REQUIRE(server->addListener(addr, port).isOk());
+
+  auto cEng = std::make_unique<TcpEngine>(cfg);
+  TcpEngine *cEngRaw = cEng.get();
+  auto client = test::TransportEngineInjector::withEngine(std::move(cEng), cfg);
+  REQUIRE(client->start().isOk());
+
+  auto conn = client->connectSync(addr, port, TlsMode::None, 5000ms);
+  REQUIRE(conn.isOk());
+  REQUIRE(waitFor([&] { return serverSid.load() != 0; }));
+
+  const int clientFd = cEngRaw->testGetSessionFd(conn.value());
+  const int serverFd = sEngRaw->testGetSessionFd(serverSid.load());
+  REQUIRE(clientFd >= 0);
+  REQUIRE(serverFd >= 0);
+  check(clientFd, serverFd);
+
+  client->stop();
+  server->stop();
+}
+
+// The value of the option, or -1 when it cannot be read.
+static int socketOption(int fd, int level, int optname)
+{
+  int value = -1;
+  socklen_t len = sizeof(value);
+  return ::getsockopt(fd, level, optname, &value, &len) == 0 ? value : -1;
+}
+
 // Shared DSCP assertion for C1 (IPv4) and F-4 (IPv6): a CS3-configured transport
 // connects to `addr`; getsockopt(level, optname) on BOTH the connected client fd and
 // the accepted server fd must read back the CS3 mark (24<<2). Local readback, so it
 // does not depend on egress observation (unavailable on this WSL2 host).
 static void expectDscpMarksSockets(const char *addr, int level, int optname)
 {
-  const std::uint16_t port = testnet::getFreePortTCP();
-
-  TransportConfig scfg;
-  scfg.protocol = Protocol::TCP;
-  scfg.dscpValue = 24; // CS3
-  auto sEng = std::make_unique<TcpEngine>(scfg);
-  TcpEngine *sEngRaw = sEng.get();
-  auto server = test::TransportEngineInjector::withEngine(std::move(sEng), scfg);
-  std::atomic<SessionId> serverSid{0};
-  server->onAccept([&](SessionId s, const TransportAddress &) { serverSid = s; });
-  REQUIRE(server->start().isOk());
-  REQUIRE(server->addListener(addr, port).isOk());
-
-  TransportConfig ccfg;
-  ccfg.protocol = Protocol::TCP;
-  ccfg.dscpValue = 24; // CS3
-  auto cEng = std::make_unique<TcpEngine>(ccfg);
-  TcpEngine *cEngRaw = cEng.get();
-  auto client = test::TransportEngineInjector::withEngine(std::move(cEng), ccfg);
-  REQUIRE(client->start().isOk());
-
-  auto conn = client->connectSync(addr, port, TlsMode::None, 5000ms);
-  REQUIRE(conn.isOk());
-  const SessionId clientSid = conn.value();
-  REQUIRE(waitFor([&] { return serverSid.load() != 0; }));
-
-  const int clientFd = cEngRaw->testGetSessionFd(clientSid);
-  const int serverFd = sEngRaw->testGetSessionFd(serverSid.load());
-  REQUIRE(clientFd >= 0);
-  REQUIRE(serverFd >= 0);
-
-  int cval = -1;
-  int sval = -1;
-  socklen_t clen = sizeof(cval);
-  socklen_t slen = sizeof(sval);
-  REQUIRE(::getsockopt(clientFd, level, optname, &cval, &clen) == 0);
-  REQUIRE(::getsockopt(serverFd, level, optname, &sval, &slen) == 0);
-  REQUIRE(cval == (24 << 2)); // CS3 => TOS/traffic-class byte 0x60 (96)
-  REQUIRE(sval == (24 << 2));
-
-  client->stop();
-  server->stop();
+  TransportConfig cfg;
+  cfg.protocol = Protocol::TCP;
+  cfg.dscpValue = 24; // CS3
+  withConnectedSockets(addr, cfg,
+                       [&](int clientFd, int serverFd)
+                       {
+                         // CS3 => TOS/traffic-class byte 0x60 (96)
+                         REQUIRE(socketOption(clientFd, level, optname) == (24 << 2));
+                         REQUIRE(socketOption(serverFd, level, optname) == (24 << 2));
+                       });
 }
 
 // ── C1: config.dscpValue is applied to the connected AND accepted data sockets ────
@@ -151,6 +166,76 @@ static void expectDscpMarksSockets(const char *addr, int level, int optname)
 TEST_CASE("C1: dscpValue marks the connected and accepted sockets (CS3)", "[transport][dscp]")
 {
   expectDscpMarksSockets("127.0.0.1", IPPROTO_IP, IP_TOS);
+}
+
+// ── T-DC-2: a silently dropped connection is found by the kernel ──────────────────
+TEST_CASE("T-DC-2: forSipTcp sets the user timeout and keepalive on both sockets",
+          "[transport][dead-connection]")
+{
+  withConnectedSockets("127.0.0.1", TransportConfig::forSipTcp(),
+                       [](int clientFd, int serverFd)
+                       {
+                         for (int fd : {clientFd, serverFd})
+                         {
+                           INFO((fd == clientFd ? "connected socket" : "accepted socket"));
+                           CHECK(socketOption(fd, IPPROTO_TCP, TCP_USER_TIMEOUT) == 20000);
+                           CHECK(socketOption(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 10);
+                           CHECK(socketOption(fd, IPPROTO_TCP, TCP_KEEPINTVL) == 4);
+                         }
+                       });
+}
+
+TEST_CASE("T-DC-2: a default config leaves the user timeout to the kernel",
+          "[transport][dead-connection]")
+{
+  withConnectedSockets("127.0.0.1", TransportConfig{},
+                       [](int clientFd, int serverFd)
+                       {
+                         CHECK(socketOption(clientFd, IPPROTO_TCP, TCP_USER_TIMEOUT) == 0);
+                         CHECK(socketOption(serverFd, IPPROTO_TCP, TCP_USER_TIMEOUT) == 0);
+                       });
+}
+
+// ── T-DC-4: the user timeout ends a session ───────────────────────────────────────
+// Loopback drops no packets, so the unacknowledged data comes from a peer that never reads: its
+// receive window closes. The second client shows that nothing else ends such a session.
+TEST_CASE("T-DC-4: tcpUserTimeout closes a session whose peer takes no more data",
+          "[transport][dead-connection]")
+{
+  tcptest::RawListener peer; // never accepts, so nobody reads
+  const int smallBuffer = 4096;
+  REQUIRE(::setsockopt(peer.fd, SOL_SOCKET, SO_RCVBUF, &smallBuffer, sizeof(smallBuffer)) == 0);
+
+  const auto withUserTimeout = [&](std::chrono::milliseconds timeout)
+  {
+    return [&smallBuffer, timeout](TransportConfig &cfg)
+    {
+      cfg.soSndBuf = smallBuffer;
+      cfg.tcpUserTimeout = timeout;
+    };
+  };
+  tcptest::Client limited(false, withUserTimeout(2s));
+  tcptest::Client unlimited(false, withUserTimeout(0ms));
+  // One payload: many queued sends would close the session with WriteBackpressure.
+  const std::string payload(4 * 1024 * 1024, 'x');
+  const auto connectAndSend = [&](tcptest::Client &client)
+  {
+    REQUIRE(client.tx->start().isOk());
+    auto sid = client.tx->connect("127.0.0.1", peer.port, TlsMode::None);
+    REQUIRE(sid.isOk());
+    REQUIRE(waitFor([&] { return client.connectCount.load() == 1; }));
+    REQUIRE(client.tx->send(sid.value(), payload.data(), payload.size()));
+    return sid.value();
+  };
+
+  const SessionId unlimitedSid = connectAndSend(unlimited);
+  const auto start = std::chrono::steady_clock::now();
+  const SessionId limitedSid = connectAndSend(limited);
+
+  REQUIRE(waitFor([&] { return limited.closesFor(limitedSid) == 1; }, 10s));
+  CHECK(limited.closeInfo(limitedSid).sysErrno == ETIMEDOUT);
+  CHECK(limited.closeTime(limitedSid) - start >= 2s);
+  CHECK(unlimited.closesFor(unlimitedSid) == 0);
 }
 
 // ── C2: maxPendingSyncOps enforced, across ops, with decrement/reuse and no leak ──

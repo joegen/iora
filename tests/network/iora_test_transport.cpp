@@ -150,7 +150,11 @@ TEST_CASE("Config::forSipTcp() has correct defaults", "[transport][config]")
   REQUIRE(c.protocol == Protocol::TCP);
   REQUIRE(c.idleTimeout == 3600s);
   REQUIRE(c.tcpKeepalive.enable == true);
-  REQUIRE(c.tcpKeepalive.idle == 120);
+  // The kernel ignores the probe count while the user timeout is set, so three probes must fit.
+  CHECK(std::chrono::seconds(c.tcpKeepalive.idle + 2 * c.tcpKeepalive.interval) < c.tcpUserTimeout);
+  CHECK(c.tcpUserTimeout == 20s);
+  CHECK(c.tcpKeepalive.idle == 10);
+  CHECK(c.tcpKeepalive.interval == 4);
   REQUIRE(c.maxPendingSyncOps == 64);
   REQUIRE(c.defaultSyncTimeout == 32000ms);
   REQUIRE(c.dscpValue == 24);
@@ -175,6 +179,7 @@ TEST_CASE("Config::forHighThroughput() enables batching", "[transport][config]")
   REQUIRE(c.batching.maxBatchSize == 128);
   REQUIRE(c.maxWriteQueue == 4096);
   REQUIRE(c.soRcvBuf == 262144);
+  CHECK(c.tcpUserTimeout == 0ms);
 }
 
 TEST_CASE("Config::forLowLatency() disables batching", "[transport][config]")
@@ -183,6 +188,7 @@ TEST_CASE("Config::forLowLatency() disables batching", "[transport][config]")
   REQUIRE(c.batching.enabled == false);
   REQUIRE(c.enableTcpNoDelay == true);
   REQUIRE(c.maxWriteQueue == 256);
+  CHECK(c.tcpUserTimeout == 0ms);
 }
 
 TEST_CASE("Default Config has documented defaults", "[transport][config]")
@@ -197,6 +203,7 @@ TEST_CASE("Default Config has documented defaults", "[transport][config]")
   REQUIRE(c.dscpValue == 0);
   REQUIRE(c.batching.enabled == false);
   REQUIRE(c.acceptRateLimit == 0.0);
+  CHECK(c.tcpUserTimeout == 0ms);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
