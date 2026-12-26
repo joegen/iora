@@ -311,6 +311,8 @@ void *operator new(std::size_t size, const std::nothrow_t &) noexcept
   engine_storm::AllocationStop::onAllocation();
   return std::malloc(size == 0 ? 1 : size);
 }
-void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+// noinline: GCC 14 inlines a replaced delete, sees std::free() on memory from operator new, and
+// reports -Wmismatched-new-delete. The pair is right: the replaced operator new uses std::malloc().
+[[gnu::noinline]] void operator delete(void *p, const std::nothrow_t &) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void *p) noexcept { std::free(p); }
+[[gnu::noinline]] void operator delete(void *p, std::size_t) noexcept { std::free(p); }
