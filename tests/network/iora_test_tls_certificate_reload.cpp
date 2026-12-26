@@ -9,9 +9,14 @@
 #include "iora_test_net_utils.hpp"
 #include "tls_test_support.hpp"
 
+#include <atomic>
 #include <string>
+#include <thread>
+#include <vector>
+
 
 using namespace iora::network;
+using namespace std::chrono_literals;
 using namespace testtls;
 
 // The test clients write on threads of the test; the engine blocks SIGPIPE only on its
@@ -107,4 +112,53 @@ TEST_CASE("T13 start: which certificates it refuses, and with which text", "[tls
     cfg.serverTls.keyFile = later->keyFile->path;
     expectStartAccepted(cfg);
   }
+}
+
+TEST_CASE("test parts: a named pipe holds the start of an engine", "[tls][reload][parts]")
+{
+  TestPki pki;
+  const auto server = pki.leaf("iora-server", {"DNS:iora-server"});
+  const std::string pem = toPemCert(server->cert.get());
+  TcpEngine engine(makeMtlsServerConfig(*server, pki.caFile->path, /*verifyPeer=*/true));
+  std::atomic<bool> started{false};
+  std::atomic<bool> ok{false};
+
+  SECTION("the reader gets what the test writes")
+  {
+    HeldFile held(server->certFile->path, "no certificate");
+    held.read(
+      [&]
+      {
+        ok = engine.start().isOk();
+        started = true;
+      });
+    REQUIRE(held.waitForReader());
+    CHECK_FALSE(started.load());
+    held.finish(pem);
+    CHECK(ok.load());
+  }
+  SECTION("nobody writes: the end of the pipe frees the reader")
+  {
+    {
+      HeldFile held(server->certFile->path, pem);
+      held.read([&] { ok = engine.start().isOk(); });
+      REQUIRE(held.waitForReader());
+    }
+    CHECK_FALSE(ok.load());
+  }
+  SECTION("a reader that comes late finds the normal file or the end of the pipe")
+  {
+    {
+      HeldFile held(server->certFile->path, pem);
+      held.read(
+        [&]
+        {
+          std::this_thread::sleep_for(100ms);
+          engine.start();
+          started = true;
+        });
+    }
+    CHECK(started.load());
+  }
+  engine.stop();
 }

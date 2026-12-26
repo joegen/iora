@@ -9,10 +9,14 @@
 #include "iora/network/transport_impl.hpp"
 #include "iora_test_net_utils.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -21,6 +25,9 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -28,6 +35,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -54,6 +62,13 @@ using X509Ptr = std::unique_ptr<X509, decltype(&::X509_free)>;
 inline PkeyPtr genKey()
 {
   EVP_PKEY *k = ::EVP_RSA_gen(2048); // OpenSSL 3.0 one-liner (non-deprecated)
+  REQUIRE(k != nullptr);
+  return PkeyPtr(k, &::EVP_PKEY_free);
+}
+
+inline PkeyPtr genEcKey()
+{
+  EVP_PKEY *k = ::EVP_EC_gen("P-256");
   REQUIRE(k != nullptr);
   return PkeyPtr(k, &::EVP_PKEY_free);
 }
@@ -140,6 +155,17 @@ inline std::string toPemKey(EVP_PKEY *k)
   return out;
 }
 
+/// Puts \p contents at \p path with a rename: a reader sees the old file or the new one.
+inline void replaceFile(const std::string &path, const std::string &contents)
+{
+  const std::string next = path + ".new";
+  {
+    std::ofstream f(next, std::ios::binary | std::ios::trunc);
+    f << contents;
+  }
+  REQUIRE(::rename(next.c_str(), path.c_str()) == 0);
+}
+
 // Temp PEM file that unlinks itself.
 struct TempPem
 {
@@ -157,6 +183,7 @@ struct TempPem
   {
     if (!path.empty()) { ::unlink(path.c_str()); }
   }
+  void replace(const std::string &contents) { replaceFile(path, contents); }
   TempPem(const TempPem &) = delete;
   TempPem &operator=(const TempPem &) = delete;
 };
@@ -176,7 +203,8 @@ struct TestPki
     caFile = std::make_unique<TempPem>(toPemCert(caCert.get()), "ca");
   }
 
-  // A leaf signed by this CA. Returns (cert-file, key-file) temp paths.
+  // A leaf signed by this CA. Returns (cert-file, key-file) temp paths. Without \p key it
+  // gets a new RSA key; with it the leaf shares that key.
   struct Leaf
   {
     PkeyPtr key;
@@ -188,9 +216,12 @@ struct TestPki
   std::shared_ptr<Leaf> leaf(const std::string &cn, const std::vector<std::string> &sans,
                              long notBeforeSec = -3600, long notAfterSec = 3600 * 24 * 365,
                              X509 *signer = nullptr, EVP_PKEY *signerKey = nullptr,
-                             const std::string &extKeyUsage = "serverAuth,clientAuth")
+                             const std::string &extKeyUsage = "serverAuth,clientAuth",
+                             EVP_PKEY *key = nullptr)
   {
-    auto lf = std::make_shared<Leaf>(Leaf{genKey(), X509Ptr(nullptr, &::X509_free), nullptr, nullptr});
+    if (key != nullptr) { REQUIRE(::EVP_PKEY_up_ref(key) == 1); }
+    auto lf = std::make_shared<Leaf>(Leaf{key != nullptr ? PkeyPtr(key, &::EVP_PKEY_free) : genKey(),
+                                          X509Ptr(nullptr, &::X509_free), nullptr, nullptr});
     lf->cert = makeCert(lf->key.get(), signer ? signer : caCert.get(),
                         signerKey ? signerKey : caKey.get(), cn, sans, false, notBeforeSec,
                         notAfterSec, extKeyUsage);
@@ -247,9 +278,13 @@ struct MtlsServer
 
   MtlsServer(const TestPki::Leaf &serverLeaf, const std::string &caFile, bool verifyPeer,
              const std::vector<std::string> &names = {}, unsigned flags = kHttpsHostFlags)
+    : MtlsServer(makeMtlsServerConfig(serverLeaf, caFile, verifyPeer, names, flags))
   {
-    tx = std::make_unique<TcpEngine>(
-      makeMtlsServerConfig(serverLeaf, caFile, verifyPeer, names, flags));
+  }
+
+  explicit MtlsServer(const TransportConfig &config)
+  {
+    tx = std::make_unique<TcpEngine>(config);
     iora::network::detail::EngineBase::Callbacks cbs{};
     cbs.onAccept = [this](SessionId, const TransportAddress &) { accepted++; };
     cbs.onConnect = [this](SessionId, const TransportAddress &) { connects++; };
@@ -451,6 +486,237 @@ std::string clientCertReason(long verifyError)
   return std::string(kClientCertMarker) + " " + ::X509_verify_cert_error_string(verifyError) +
          ")";
 }
+
+/// The certificate that the other side showed on \p ssl, or an empty string.
+inline std::string peerCertPem(const SSL *ssl)
+{
+  X509Ptr cert(::SSL_get1_peer_certificate(ssl), &::X509_free);
+  return cert ? toPemCert(cert.get()) : std::string();
+}
+
+/// Bare-OpenSSL TLS server for the client side of an engine. It asks every client for a
+/// certificate, keeps the connections open, sends back what it gets, and records what each
+/// client showed. \p version 0: TLS 1.2 and 1.3.
+class RecordingTlsPeer
+{
+public:
+  RecordingTlsPeer(const TestPki::Leaf &leaf, const std::string &caFile, int version = 0,
+                   const char *clientSigalgs = nullptr)
+  {
+    REQUIRE(_ctx != nullptr);
+    if (version != 0)
+    {
+      REQUIRE(::SSL_CTX_set_min_proto_version(_ctx.get(), version) == 1);
+      REQUIRE(::SSL_CTX_set_max_proto_version(_ctx.get(), version) == 1);
+    }
+    REQUIRE(::SSL_CTX_use_certificate_file(_ctx.get(), leaf.certFile->path.c_str(),
+                                           SSL_FILETYPE_PEM) == 1);
+    REQUIRE(::SSL_CTX_use_PrivateKey_file(_ctx.get(), leaf.keyFile->path.c_str(),
+                                          SSL_FILETYPE_PEM) == 1);
+    REQUIRE(::SSL_CTX_load_verify_locations(_ctx.get(), caFile.c_str(), nullptr) == 1);
+    ::SSL_CTX_set_verify(_ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    if (clientSigalgs != nullptr)
+    {
+      REQUIRE(::SSL_CTX_set1_client_sigalgs_list(_ctx.get(), clientSigalgs) == 1);
+    }
+
+    _listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(_listener >= 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    REQUIRE(::bind(_listener, reinterpret_cast<sockaddr *>(&address), length) == 0);
+    REQUIRE(::listen(_listener, 128) == 0);
+    REQUIRE(::getsockname(_listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+    _port = ntohs(address.sin_port);
+    _acceptor = std::thread([this] { acceptAll(); });
+  }
+
+  ~RecordingTlsPeer()
+  {
+    ::shutdown(_listener, SHUT_RDWR);
+    _acceptor.join();
+    ::close(_listener);
+    {
+      std::lock_guard<std::mutex> lk(_mutex);
+      for (int fd : _open) { ::shutdown(fd, SHUT_RDWR); }
+    }
+    for (std::thread &connection : _connections) { connection.join(); }
+  }
+
+  RecordingTlsPeer(const RecordingTlsPeer &) = delete;
+  RecordingTlsPeer &operator=(const RecordingTlsPeer &) = delete;
+
+  std::uint16_t port() const { return _port; }
+
+  /// One entry for each finished handshake, in the order in which they ended.
+  std::vector<std::string> clientCerts()
+  {
+    std::lock_guard<std::mutex> lk(_mutex);
+    return _clientCerts;
+  }
+
+  int refused() const { return _refused.load(); }
+
+private:
+  void acceptAll()
+  {
+    while (true)
+    {
+      const int fd = ::accept4(_listener, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd < 0) { return; }
+      {
+        std::lock_guard<std::mutex> lk(_mutex);
+        _open.push_back(fd);
+      }
+      _connections.emplace_back([this, fd] { serve(fd); });
+    }
+  }
+
+  void serve(int fd)
+  {
+    {
+      std::unique_ptr<SSL, decltype(&::SSL_free)> ssl(::SSL_new(_ctx.get()), &::SSL_free);
+      ::SSL_set_fd(ssl.get(), fd);
+      if (::SSL_accept(ssl.get()) == 1)
+      {
+        const std::string cert = peerCertPem(ssl.get());
+        {
+          std::lock_guard<std::mutex> lk(_mutex);
+          _clientCerts.push_back(cert);
+        }
+        char buffer[4096];
+        int n = 0;
+        while ((n = ::SSL_read(ssl.get(), buffer, sizeof(buffer))) > 0 &&
+               ::SSL_write(ssl.get(), buffer, n) == n)
+        {
+        }
+      }
+      else
+      {
+        _refused++;
+      }
+    }
+    std::lock_guard<std::mutex> lk(_mutex);
+    _open.erase(std::find(_open.begin(), _open.end(), fd));
+    ::close(fd);
+  }
+
+  std::unique_ptr<SSL_CTX, decltype(&::SSL_CTX_free)> _ctx{::SSL_CTX_new(::TLS_server_method()),
+                                                          &::SSL_CTX_free};
+  int _listener{-1};
+  std::uint16_t _port{0};
+  std::mutex _mutex;
+  std::vector<int> _open;
+  std::vector<std::string> _clientCerts;
+  std::atomic<int> _refused{0};
+  std::vector<std::thread> _connections; ///< written by the acceptor only, read after its end
+  std::thread _acceptor;
+};
+
+/// A folder whose names are links into a second folder, like live/ and archive/ of certbot.
+class LinkFolder
+{
+public:
+  LinkFolder()
+  {
+    char name[] = "/tmp/iora_tls_links_XXXXXX";
+    REQUIRE(::mkdtemp(name) != nullptr);
+    _root = name;
+    std::filesystem::create_directories(_root / "live");
+    std::filesystem::create_directories(_root / "archive");
+  }
+  ~LinkFolder()
+  {
+    std::error_code ignored;
+    std::filesystem::remove_all(_root, ignored);
+  }
+  LinkFolder(const LinkFolder &) = delete;
+  LinkFolder &operator=(const LinkFolder &) = delete;
+
+  std::string path(const std::string &link) const { return (_root / "live" / link).string(); }
+
+  void addFile(const std::string &file, const std::string &contents)
+  {
+    std::ofstream f(_root / "archive" / file, std::ios::binary);
+    f << contents;
+  }
+  void removeLink(const std::string &link) { std::filesystem::remove(_root / "live" / link); }
+  void createLink(const std::string &link, const std::string &file)
+  {
+    std::filesystem::create_symlink(_root / "archive" / file, _root / "live" / link);
+  }
+
+private:
+  std::filesystem::path _root;
+};
+
+/// A named pipe in the place of a file. It holds the thread that reads the file, until the
+/// test gives it the contents. The end of this object always frees that thread.
+class HeldFile
+{
+public:
+  /// Puts the pipe at \p path. \p normal is the file that comes there afterwards.
+  HeldFile(const std::string &path, std::string normal) : _path(path), _normal(std::move(normal))
+  {
+    const std::string next = _path + ".pipe";
+    REQUIRE(::mkfifo(next.c_str(), 0600) == 0);
+    REQUIRE(::rename(next.c_str(), _path.c_str()) == 0);
+  }
+
+  ~HeldFile()
+  {
+    // Also for a reader that comes only now. This open never waits, and it lets a waiting
+    // reader go on; after the rename a new reader finds the normal file; the close ends the
+    // contents for a reader of the pipe.
+    const int release = ::open(_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    replaceFile(_path, _normal);
+    closeWriter();
+    if (release >= 0) { ::close(release); }
+    if (_reader.joinable()) { _reader.join(); }
+  }
+
+  HeldFile(const HeldFile &) = delete;
+  HeldFile &operator=(const HeldFile &) = delete;
+
+  void read(std::function<void()> reader) { _reader = std::thread(std::move(reader)); }
+
+  /// True when a reader is inside. Then the normal file is in place for everybody else.
+  bool waitForReader(std::chrono::milliseconds timeout = 5000ms)
+  {
+    const bool inside = waitFor(
+      [this]
+      {
+        _writer = ::open(_path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        return _writer >= 0;
+      },
+      timeout);
+    if (inside) { replaceFile(_path, _normal); }
+    return inside;
+  }
+
+  /// Gives the reader its contents and waits for its thread.
+  void finish(const std::string &contents)
+  {
+    REQUIRE(::write(_writer, contents.data(), contents.size()) ==
+            static_cast<ssize_t>(contents.size()));
+    closeWriter();
+    _reader.join();
+  }
+
+private:
+  void closeWriter()
+  {
+    if (_writer >= 0) { ::close(_writer); }
+    _writer = -1;
+  }
+
+  std::string _path;
+  std::string _normal;
+  int _writer{-1};
+  std::thread _reader;
+};
 
 struct ResumeVariant
 {
