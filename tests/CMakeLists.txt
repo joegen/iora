@@ -122,6 +122,7 @@ set(NETWORK_TESTS
     network/iora_test_transport_sid_surfacing
     network/iora_test_transport_sync_dscp_fixes
     network/iora_test_tls_identity
+    network/iora_test_tls_certificate_reload
     network/iora_test_tcp_engine_sigpipe_guard
     network/iora_test_engine_introspection
     network/iora_test_tcp_setup_close_codes
@@ -363,6 +364,7 @@ foreach(_teardown_race_test
         network::iora_test_tcp_engine_teardown_race
         network::iora_test_udp_engine_teardown_race
         network::iora_test_dns_transport_lifecycle_restructure
+        network::iora_test_tls_certificate_reload
         service::iora_test_plugin_drain
         web::test_channels_concurrency)
     if(TEST ${_teardown_race_test})
@@ -676,6 +678,9 @@ set(IORA_SANITIZED_TEST_TARGETS
     iora_test_engine_session_id
     iora_test_tcp_reset_drain
 
+    # Certificate reload beside connects, accepts, start() and stop() (tracker 2026-12-26-18).
+    iora_test_tls_certificate_reload
+
     # plugin_callback_ownership (tracker 2026-10-16-12): owner gate + registries.
     iora_test_callback_ownership
     iora_test_event_queue
@@ -829,6 +834,11 @@ foreach(_san_target ${IORA_SANITIZED_TEST_TARGETS})
         endif()
     endif()
 endforeach()
+
+if(IORA_ENABLE_TSAN AND TEST network::iora_test_tls_certificate_reload)
+    set_tests_properties(network::iora_test_tls_certificate_reload PROPERTIES ENVIRONMENT
+        "TSAN_OPTIONS=halt_on_error=1:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tsan_suppressions.txt")
+endif()
 
 # Create a test target that runs all enabled individual tests
 if(ALL_TESTS)

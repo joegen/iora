@@ -1,0 +1,8 @@
+# Suppressions for the thread sanitizer. Each entry names one library that is not
+# instrumented and gives the reason. A key in the namespace iora is not allowed:
+# such a report is a real finding.
+
+# OpenSSL (libcrypto) is not instrumented. The sanitizer does not see its lock-free
+# reads, so it reports a race inside libcrypto between threads that use TLS at the
+# same time. This hides every report that has a libcrypto frame in a stack.
+race:libcrypto.so.3
