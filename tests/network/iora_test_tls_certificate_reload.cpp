@@ -7,11 +7,16 @@
 #include <catch2/catch.hpp>
 
 #include "iora_test_net_utils.hpp"
+#include "tcp_engine_test_access.hpp"
 #include "tls_test_support.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <ctime>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -387,4 +392,738 @@ TEST_CASE("T6 reloads beside connections in both directions", "[tls][reload][thr
   WARN("T6: " << handshakes.load() << " handshakes, " << reloads.load() << " reloads; inbound "
               << inboundSeen[0].load() << "/" << inboundSeen[1].load() << ", outbound "
               << outboundSeen(certs[0]) << "/" << outboundSeen(certs[1]));
+}
+
+namespace
+{
+using Clock = std::chrono::system_clock;
+
+/// A certificate pair as text.
+struct PemPair
+{
+  std::string cert;
+  std::string key;
+  Clock::time_point notAfter;
+};
+
+PemPair pemPair(const TestPki::Leaf &leaf)
+{
+  std::tm end{};
+  REQUIRE(::ASN1_TIME_to_tm(::X509_get0_notAfter(leaf.cert.get()), &end) == 1);
+  return PemPair{toPemCert(leaf.cert.get()), toPemKey(leaf.key.get()),
+                 Clock::from_time_t(::timegm(&end))};
+}
+
+void putPair(const TestPki::Leaf &files, const PemPair &pair) { putPair(files, pair.cert, pair.key); }
+
+/// The log lines about certificates while this object lives.
+class CertificateLog
+{
+public:
+  CertificateLog()
+  {
+    iora::core::Logger::setExternalHandler(
+      [this](iora::core::Logger::Level level, const std::string &, const std::string &text)
+      {
+        if (text.find("TLS certificate") == std::string::npos) { return; }
+        std::lock_guard<std::mutex> lk(_mutex);
+        (level == iora::core::Logger::Level::Warning ? _warnings : _infos).push_back(text);
+      });
+  }
+  ~CertificateLog() { iora::core::Logger::clearExternalHandler(); }
+  CertificateLog(const CertificateLog &) = delete;
+  CertificateLog &operator=(const CertificateLog &) = delete;
+
+  std::vector<std::string> warnings() { return copy(_warnings); }
+  std::vector<std::string> infos() { return copy(_infos); }
+
+private:
+  std::vector<std::string> copy(const std::vector<std::string> &lines)
+  {
+    std::lock_guard<std::mutex> lk(_mutex);
+    return lines;
+  }
+  std::mutex _mutex;
+  std::vector<std::string> _warnings;
+  std::vector<std::string> _infos;
+};
+
+/// Waits until the I/O thread has done everything that was posted before.
+void waitForQueue(iora::network::detail::EngineBase &engine)
+{
+  auto done = std::make_shared<std::promise<void>>();
+  auto future = done->get_future();
+  REQUIRE(engine.runOnIoThread([done] { done->set_value(); }));
+  REQUIRE(future.wait_for(10s) == std::future_status::ready);
+}
+
+void requireChanged(const TlsReloadResult &result, const PemPair &shown)
+{
+  REQUIRE(result.isOk());
+  CHECK(result.value().changed);
+  CHECK(result.value().leafPem == shown.cert);
+  CHECK(result.value().notAfter == shown.notAfter);
+}
+
+void requireUnchanged(const TlsReloadResult &result, const PemPair &shown)
+{
+  REQUIRE(result.isOk());
+  CHECK_FALSE(result.value().changed);
+  CHECK(result.value().leafPem == shown.cert);
+  CHECK(result.value().notAfter == shown.notAfter);
+}
+
+void requireRefused(const TlsReloadResult &result, TransportError code, const std::string &message)
+{
+  REQUIRE(result.isErr());
+  CHECK(result.error().code == code);
+  CHECK(result.error().message == message);
+}
+
+bool echoes(BareTlsClient &client) { return client.write("ping") == 4 && client.readExact(4) == "ping"; }
+
+/// The certificate that a new connection gets.
+std::string newInboundCert(std::uint16_t port, int version = TLS1_3_VERSION,
+                           const TestPki::Leaf *clientLeaf = nullptr)
+{
+  BareTlsClient client(version, clientLeaf);
+  REQUIRE(client.connect(port) == 1);
+  REQUIRE(echoes(client));
+  const std::string cert = peerCertPem(client.ssl.get());
+  client.closeClean();
+  return cert;
+}
+
+TransportConfig serverConfig(const TestPki::Leaf &files)
+{
+  return makeMtlsServerConfig(files, "", /*verifyPeer=*/false);
+}
+
+/// Opens a connection of the engine and waits for one echo; 0 when that fails.
+SessionId openOutbound(MtlsServer &engine, RecordingTlsPeer &peer)
+{
+  const auto finished = [&] { return peer.clientCerts().size() + static_cast<std::size_t>(peer.refused()); };
+  const std::size_t before = finished();
+  const auto sid = engine.tx->connect("127.0.0.1", peer.port(), TlsMode::Client);
+  REQUIRE(sid.isOk());
+  REQUIRE(waitFor([&] { return finished() > before; }));
+  return sid.value();
+}
+} // namespace
+
+TEST_CASE("T1 a new inbound connection gets the renewed certificate, an open one goes on",
+          "[tls][reload][exchange]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const PemPair first = pemPair(*files);
+
+  SECTION("the same kind of key")
+  {
+    const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}, -kHour, 90 * kDay));
+    const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+    CAPTURE(version);
+    MtlsServer srv(serverConfig(*files));
+    BareTlsClient open(version, nullptr);
+    REQUIRE(open.connect(srv.port) == 1);
+    REQUIRE(peerCertPem(open.ssl.get()) == first.cert);
+    REQUIRE(echoes(open));
+
+    putPair(*files, second);
+    requireChanged(srv.tx->reloadTlsCertificates(), second);
+    waitForQueue(*srv.tx);
+
+    CHECK(newInboundCert(srv.port, version) == second.cert);
+    CHECK(echoes(open));
+    CHECK(srv.closes.load() <= 1); // the second connection only
+    open.closeClean();
+  }
+  SECTION("an ECDSA key after an RSA key: the RSA pair is gone")
+  {
+    const auto ecKey = genEcKey();
+    const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}, -kHour, 90 * kDay,
+                                             nullptr, nullptr, "serverAuth", ecKey.get()));
+    MtlsServer srv(serverConfig(*files));
+    BareTlsClient rsaOnly(TLS1_2_VERSION, nullptr);
+    REQUIRE(::SSL_CTX_set_cipher_list(rsaOnly.ctx.get(), "ECDHE-RSA-AES128-GCM-SHA256") == 1);
+    REQUIRE(rsaOnly.connect(srv.port) == 1);
+    rsaOnly.closeClean();
+
+    putPair(*files, second);
+    requireChanged(srv.tx->reloadTlsCertificates(), second);
+    waitForQueue(*srv.tx);
+
+    CHECK(newInboundCert(srv.port, TLS1_2_VERSION) == second.cert);
+    CHECK(rsaOnly.connect(srv.port) != 1);
+  }
+}
+
+TEST_CASE("T2 a new outbound connection shows the renewed certificate", "[tls][reload][exchange]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-client", {"DNS:iora-client"});
+  const auto other = pki.leaf("iora-other", {"DNS:iora-other", "IP:127.0.0.1"});
+  const PemPair first = pemPair(*files);
+
+  SECTION("the same kind of key")
+  {
+    const PemPair second = pemPair(*pki.leaf("iora-client", {"DNS:iora-client"}));
+    const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+    CAPTURE(version);
+    RecordingTlsPeer peer(*other, pki.caFile->path, version);
+    MtlsServer engine(dualRoleConfig(pki, *files, *files));
+    const SessionId open = openOutbound(engine, peer);
+
+    putPair(*files, second);
+    requireChanged(engine.tx->reloadTlsCertificates(), second);
+    openOutbound(engine, peer);
+
+    CHECK(peer.clientCerts() == std::vector<std::string>{first.cert, second.cert});
+    // The engine sends every echo back, so one "ping" on the open connection keeps coming.
+    REQUIRE(engine.tx->send(open, "ping", 4));
+    CHECK(waitFor([&] { return engine.dataBytes.load() >= 8; }));
+    CHECK(engine.closes.load() == 0);
+  }
+  SECTION("an ECDSA key after an RSA key: the RSA pair is gone")
+  {
+    const auto ecKey = genEcKey();
+    const PemPair second = pemPair(*pki.leaf("iora-client", {"DNS:iora-client"}, -kHour, kDay,
+                                             nullptr, nullptr, "clientAuth", ecKey.get()));
+    RecordingTlsPeer peer(*other, pki.caFile->path, TLS1_3_VERSION, "rsa_pss_rsae_sha256");
+    MtlsServer engine(dualRoleConfig(pki, *files, *files));
+    openOutbound(engine, peer);
+    REQUIRE(peer.refused() == 0);
+
+    putPair(*files, second);
+    requireChanged(engine.tx->reloadTlsCertificates(), second);
+    openOutbound(engine, peer);
+
+    CHECK(peer.refused() == 1);
+    CHECK(peer.clientCerts() == std::vector<std::string>{first.cert});
+  }
+}
+
+TEST_CASE("T3 a bad file changes nothing", "[tls][reload][refusal]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const auto client = pki.leaf("iora-client", {"DNS:iora-client"});
+  TempPem ca(toPemCert(pki.caCert.get()), "own-ca");
+  const PemPair first = pemPair(*files);
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}));
+  const std::string certPath = files->certFile->path;
+  const std::string keyPath = files->keyFile->path;
+  const auto half = [](const std::string &text) { return text.substr(0, text.size() / 2); };
+
+  MtlsServer srv(makeMtlsServerConfig(*files, ca.path, /*verifyPeer=*/true));
+  BareTlsClient open(TLS1_3_VERSION, client.get());
+  REQUIRE(open.connect(srv.port) == 1);
+  REQUIRE(echoes(open));
+
+  std::string reason;
+  SECTION("certificate missing")
+  {
+    putPair(*files, second);
+    ::unlink(certPath.c_str());
+    reason = "Server cert file not readable: " + certPath;
+  }
+  SECTION("key missing")
+  {
+    putPair(*files, second);
+    ::unlink(keyPath.c_str());
+    reason = "Server key file not readable: " + keyPath;
+  }
+  SECTION("certificate cut in the middle")
+  {
+    putPair(*files, half(second.cert), second.key);
+    reason = "load server cert/key failed";
+  }
+  SECTION("key cut in the middle")
+  {
+    putPair(*files, second.cert, half(second.key));
+    reason = "load server cert/key failed";
+  }
+  SECTION("new certificate with the old key")
+  {
+    putPair(*files, second.cert, first.key);
+    reason = "load server cert/key failed";
+  }
+  SECTION("old certificate with the new key")
+  {
+    putPair(*files, first.cert, second.key);
+    reason = "load server cert/key failed";
+  }
+  SECTION("the new certificate has ended")
+  {
+    putPair(*files, pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}, -2 * kDay, -kDay)));
+    reason = "server certificate has ended: " + certPath;
+  }
+  SECTION("the new certificate is not valid yet")
+  {
+    putPair(*files, pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}, kHour, kDay)));
+    reason = "server certificate is not valid yet: " + certPath;
+  }
+  SECTION("CA file missing")
+  {
+    putPair(*files, second);
+    ::unlink(ca.path.c_str());
+    reason = "server load CA failed";
+  }
+
+  {
+    CertificateLog log;
+    requireRefused(srv.tx->reloadTlsCertificates(), TransportError::Config, reason);
+    CHECK(log.warnings() == std::vector<std::string>{
+                              "TLS certificate not reloaded, the old one stays in use: " + reason});
+    CHECK(log.infos().empty());
+  }
+  CHECK(srv.tx->lastError().message.empty());
+  waitForQueue(*srv.tx);
+  CHECK(newInboundCert(srv.port, TLS1_3_VERSION, client.get()) == first.cert);
+  CHECK(echoes(open));
+
+  putPair(*files, second);
+  ca.replace(toPemCert(pki.caCert.get()));
+  requireChanged(srv.tx->reloadTlsCertificates(), second);
+  waitForQueue(*srv.tx);
+  CHECK(newInboundCert(srv.port, TLS1_3_VERSION, client.get()) == second.cert);
+  CHECK(echoes(open));
+  open.closeClean();
+}
+
+TEST_CASE("T4 certbot switches its links one after the other", "[tls][reload][refusal]")
+{
+  TestPki pki;
+  const PemPair pairs[2] = {pemPair(*pki.leaf("iora-server", {"DNS:iora-server"})),
+                            pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}))};
+  // The order of certbot.
+  const std::vector<std::string> names = {"cert", "privkey", "chain", "fullchain"};
+  LinkFolder folder;
+  for (int i = 0; i < 2; ++i)
+  {
+    const std::string number = std::to_string(i + 1) + ".pem";
+    folder.addFile("cert" + number, pairs[i].cert);
+    folder.addFile("privkey" + number, pairs[i].key);
+    folder.addFile("chain" + number, toPemCert(pki.caCert.get()));
+    folder.addFile("fullchain" + number, pairs[i].cert + toPemCert(pki.caCert.get()));
+  }
+  for (const std::string &name : names) { folder.createLink(name + ".pem", name + "1.pem"); }
+
+  TransportConfig cfg{};
+  cfg.serverTls.enabled = true;
+  cfg.serverTls.defaultMode = TlsMode::Server;
+  cfg.serverTls.certFile = folder.path("fullchain.pem");
+  cfg.serverTls.keyFile = folder.path("privkey.pem");
+  MtlsServer srv(cfg);
+
+  for (const std::string &name : names)
+  {
+    CAPTURE(name);
+    folder.removeLink(name + ".pem");
+    const auto between = srv.tx->reloadTlsCertificates();
+    CHECK((between.isErr() || !between.value().changed));
+    folder.createLink(name + ".pem", name + "2.pem");
+    const auto after = srv.tx->reloadTlsCertificates();
+    if (name == names.back()) { requireChanged(after, pairs[1]); }
+    else { CHECK((after.isErr() || !after.value().changed)); }
+  }
+  waitForQueue(*srv.tx);
+  CHECK(newInboundCert(srv.port) == pairs[1].cert);
+}
+
+TEST_CASE("T5 a connection that waits for its handshake keeps the old certificate",
+          "[tls][reload][exchange]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const PemPair first = pemPair(*files);
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}));
+  MtlsServer srv(serverConfig(*files));
+
+  BareTlsClient early(TLS1_3_VERSION, nullptr);
+  early.fd = testnet::ScopedFd(testnet::connectLoopbackTcp(srv.port, 5));
+  REQUIRE(early.fd.get() >= 0);
+  REQUIRE(waitFor([&] { return srv.accepted.load() == 1; }));
+
+  putPair(*files, second);
+  requireChanged(srv.tx->reloadTlsCertificates(), second);
+  waitForQueue(*srv.tx);
+
+  early.ssl.reset(::SSL_new(early.ctx.get()));
+  ::SSL_set_fd(early.ssl.get(), early.fd.get());
+  REQUIRE(::SSL_connect(early.ssl.get()) == 1);
+  CHECK(peerCertPem(early.ssl.get()) == first.cert);
+  CHECK(echoes(early));
+  early.closeClean();
+}
+
+namespace
+{
+using SessionPtr = std::unique_ptr<SSL_SESSION, decltype(&::SSL_SESSION_free)>;
+
+/// Connects with \p saved (may be empty), checks if it was resumed, and returns the new session.
+SessionPtr connectForSession(BareTlsClient &client, std::uint16_t port, SSL_SESSION *saved,
+                             bool resumed)
+{
+  REQUIRE(client.connect(port, saved) == 1);
+  CHECK(::SSL_session_reused(client.ssl.get()) == (resumed ? 1 : 0));
+  REQUIRE(echoes(client));
+  SessionPtr session(::SSL_get1_session(client.ssl.get()), &::SSL_SESSION_free);
+  REQUIRE(session != nullptr);
+  return session;
+}
+} // namespace
+
+TEST_CASE("T7 a session from before the reload is not resumed", "[tls][reload][exchange]")
+{
+  const auto variant = GENERATE(ResumeVariant{"TLS1.2 session-ID", TLS1_2_VERSION, true},
+                                ResumeVariant{"TLS1.2 ticket", TLS1_2_VERSION, false},
+                                ResumeVariant{"TLS1.3 ticket", TLS1_3_VERSION, false});
+  CAPTURE(variant.name);
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const auto clientLeaf = pki.leaf("iora-client", {"DNS:iora-client"});
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}));
+  MtlsServer srv(makeMtlsServerConfig(*files, pki.caFile->path, /*verifyPeer=*/true));
+  BareTlsClient client(variant.version, clientLeaf.get(), variant.noTicket);
+
+  SessionPtr session = connectForSession(client, srv.port, nullptr, false);
+  client.closeClean();
+  session = connectForSession(client, srv.port, session.get(), true);
+  client.closeClean();
+  REQUIRE(::SSL_SESSION_is_resumable(session.get()) == 1);
+
+  putPair(*files, second);
+  requireChanged(srv.tx->reloadTlsCertificates(), second);
+  waitForQueue(*srv.tx);
+  connectForSession(client, srv.port, session.get(), false);
+  CHECK(peerCertPem(client.ssl.get()) == second.cert);
+  client.closeClean();
+}
+
+TEST_CASE("T8 an unchanged certificate is no work", "[tls][reload][refusal]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const PemPair first = pemPair(*files);
+
+  SECTION("the same files")
+  {
+    MtlsServer srv(serverConfig(*files));
+    BareTlsClient client(TLS1_3_VERSION, nullptr);
+    SessionPtr session = connectForSession(client, srv.port, nullptr, false);
+    client.closeClean();
+    CertificateLog log;
+    requireUnchanged(srv.tx->reloadTlsCertificates(), first);
+    CHECK(log.warnings().empty());
+    CHECK(log.infos().empty());
+    waitForQueue(*srv.tx);
+    connectForSession(client, srv.port, session.get(), true);
+    client.closeClean();
+  }
+  SECTION("one more certificate in the chain")
+  {
+    MtlsServer srv(serverConfig(*files));
+    files->certFile->replace(first.cert + toPemCert(pki.caCert.get()));
+    requireChanged(srv.tx->reloadTlsCertificates(), first);
+    requireUnchanged(srv.tx->reloadTlsCertificates(), first);
+  }
+  SECTION("in use: a server certificate that is not valid yet")
+  {
+    const auto later = pki.leaf("iora-server", {"DNS:iora-server"}, kHour, kDay);
+    MtlsServer srv(serverConfig(*later));
+    CertificateLog log;
+    requireUnchanged(srv.tx->reloadTlsCertificates(), pemPair(*later));
+    CHECK(log.warnings().empty());
+    CHECK(log.infos().empty());
+  }
+  SECTION("in use: a client certificate that has ended")
+  {
+    const auto ended = pki.leaf("iora-client", {"DNS:iora-client"}, -2 * kDay, -kDay);
+    TransportConfig cfg = dualRoleConfig(pki, *files, *ended);
+    cfg.serverTls = {};
+    TcpEngine engine(cfg);
+    REQUIRE(engine.start().isOk());
+    CertificateLog log;
+    requireUnchanged(engine.reloadTlsCertificates(), pemPair(*ended));
+    CHECK(log.warnings().empty());
+    CHECK(log.infos().empty());
+  }
+  SECTION("in use: a server certificate that ends while the engine runs")
+  {
+    const auto shortLife = pki.leaf("iora-server", {"DNS:iora-server"}, -kHour, 3);
+    const PemPair pair = pemPair(*shortLife);
+    MtlsServer srv(serverConfig(*shortLife));
+    REQUIRE(waitFor([&] { return Clock::now() > pair.notAfter + 1s; }, 15s));
+    CertificateLog log;
+    requireUnchanged(srv.tx->reloadTlsCertificates(), pair);
+    CHECK(log.warnings().empty());
+    CHECK(log.infos().empty());
+  }
+}
+
+TEST_CASE("T9 different files for the two sides", "[tls][reload][refusal]")
+{
+  TestPki pki;
+  const auto server = pki.leaf("iora-server", {"DNS:iora-server"});
+  const auto client = pki.leaf("iora-client", {"DNS:iora-client"});
+  const auto other = pki.leaf("iora-other", {"DNS:iora-other", "IP:127.0.0.1"});
+  const PemPair server1 = pemPair(*server);
+  const PemPair client1 = pemPair(*client);
+  const PemPair server2 = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}));
+  const PemPair client2 = pemPair(*pki.leaf("iora-client", {"DNS:iora-client"}, -kHour, 90 * kDay));
+  RecordingTlsPeer peer(*other, pki.caFile->path);
+
+  SECTION("only the client file is bad: neither side changes")
+  {
+    MtlsServer engine(dualRoleConfig(pki, *server, *client));
+    putPair(*server, server2);
+    putPair(*client, client2.cert, client1.key);
+    CertificateLog log;
+    requireRefused(engine.tx->reloadTlsCertificates(), TransportError::Config,
+                   "client load key failed");
+    CHECK(log.warnings().size() == 1);
+    CHECK(log.infos().empty());
+    waitForQueue(*engine.tx);
+    CHECK(newInboundCert(engine.port, TLS1_3_VERSION, other.get()) == server1.cert);
+    openOutbound(engine, peer);
+    CHECK(peer.clientCerts() == std::vector<std::string>{client1.cert});
+  }
+  SECTION("only the client file is new")
+  {
+    MtlsServer engine(dualRoleConfig(pki, *server, *client));
+    putPair(*client, client2);
+    CertificateLog log;
+    requireChanged(engine.tx->reloadTlsCertificates(), server1);
+    CHECK(log.warnings().empty());
+    REQUIRE(log.infos().size() == 1);
+    CHECK(log.infos()[0].find("TLS certificate reloaded (client): " + client->certFile->path +
+                              ", valid until ") == 0);
+    openOutbound(engine, peer);
+    CHECK(peer.clientCerts() == std::vector<std::string>{client2.cert});
+    CHECK(newInboundCert(engine.port, TLS1_3_VERSION, other.get()) == server1.cert);
+  }
+  SECTION("an engine with a client certificate only")
+  {
+    TransportConfig cfg = dualRoleConfig(pki, *server, *client);
+    cfg.serverTls = {};
+    TcpEngine engine(cfg);
+    REQUIRE(engine.start().isOk());
+    requireUnchanged(engine.reloadTlsCertificates(), client1);
+    putPair(*client, client2);
+    requireChanged(engine.reloadTlsCertificates(), client2);
+  }
+}
+
+TEST_CASE("T10 a reload that cannot be done", "[tls][reload][refusal]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const PemPair first = pemPair(*files);
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}));
+  CertificateLog log;
+
+  SECTION("before the start and after the stop")
+  {
+    TcpEngine engine(serverConfig(*files));
+    requireRefused(engine.reloadTlsCertificates(), TransportError::Config, "engine not running");
+    REQUIRE(engine.start().isOk());
+    engine.stop();
+    requireRefused(engine.reloadTlsCertificates(), TransportError::Config, "engine not running");
+  }
+  SECTION("UDP")
+  {
+    auto udp = Transport::udp();
+    REQUIRE(udp->start().isOk());
+    requireRefused(udp->reloadTlsCertificates(), TransportError::Config, "no TLS on this engine");
+    udp->stop();
+  }
+  SECTION("no certificate")
+  {
+    auto tcp = Transport::tcp();
+    REQUIRE(tcp->start().isOk());
+    requireRefused(tcp->reloadTlsCertificates(), TransportError::Config,
+                   "no certificate on this engine");
+    tcp->stop();
+  }
+  SECTION("a server certificate without a key file")
+  {
+    TransportConfig cfg = serverConfig(*files);
+    cfg.serverTls.keyFile.clear();
+    TcpEngine engine(cfg);
+    REQUIRE(engine.start().isOk());
+    requireRefused(engine.reloadTlsCertificates(), TransportError::Config,
+                   "no certificate on this engine");
+  }
+  SECTION("the exchange cannot be queued")
+  {
+    MtlsServer srv(serverConfig(*files));
+    putPair(*files, second);
+    TcpEngineTestAccess::injectEnqueueFailure(*srv.tx, true);
+    requireRefused(srv.tx->reloadTlsCertificates(), TransportError::ShuttingDown,
+                   "exchange not queued");
+    TcpEngineTestAccess::injectEnqueueFailure(*srv.tx, false);
+    waitForQueue(*srv.tx);
+    CHECK(newInboundCert(srv.port) == first.cert);
+    CHECK(log.infos().empty());
+    requireChanged(srv.tx->reloadTlsCertificates(), second);
+  }
+  CHECK(log.warnings().empty());
+}
+
+TEST_CASE("T11 a certificate with an earlier end date is taken", "[tls][reload][refusal]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}, -kHour, kDay));
+  REQUIRE(second.notAfter < pemPair(*files).notAfter);
+  MtlsServer srv(serverConfig(*files));
+  putPair(*files, second);
+  requireChanged(srv.tx->reloadTlsCertificates(), second);
+  waitForQueue(*srv.tx);
+  CHECK(newInboundCert(srv.port) == second.cert);
+}
+
+TEST_CASE("T12 reloads beside stop() and start()", "[tls][reload][threads]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  // The same key, so that every mix of the files fits.
+  const PemPair first = pemPair(*files);
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}, -kHour, 90 * kDay,
+                                           nullptr, nullptr, "serverAuth", files->key.get()));
+  MtlsServer srv(serverConfig(*files));
+  TcpEngine &engine = *srv.tx;
+  const auto listen = [&] { return testnet::addLoopbackListeners(engine, SOCK_STREAM, TlsMode::Server); };
+
+  SECTION("a reload of the run before cannot reach the next run")
+  {
+    std::promise<TlsReloadResult> answer;
+    std::atomic<bool> started{false};
+    std::thread starter;
+    {
+      HeldFile held(files->certFile->path, first.cert);
+      held.read([&] { answer.set_value(engine.reloadTlsCertificates()); });
+      REQUIRE(held.waitForReader());
+      engine.stop();
+      starter = std::thread([&] { started = engine.start().isOk(); });
+      CHECK(waitFor([&] { return engine.isRunning(); }));
+      held.finish(second.cert);
+    }
+    starter.join();
+    requireRefused(answer.get_future().get(), TransportError::ShuttingDown, "exchange not queued");
+    REQUIRE(started.load());
+    CHECK(newInboundCert(listen()) == first.cert);
+  }
+  SECTION("a start that reads its files refuses a reload")
+  {
+    engine.stop();
+    std::atomic<bool> started{false};
+    {
+      HeldFile held(files->certFile->path, second.cert);
+      held.read([&] { started = engine.start().isOk(); });
+      REQUIRE(held.waitForReader());
+      requireRefused(engine.reloadTlsCertificates(), TransportError::Config, "engine not running");
+      CHECK_FALSE(started.load());
+      held.finish(first.cert);
+    }
+    REQUIRE(started.load());
+    requireChanged(engine.reloadTlsCertificates(), second);
+    CHECK(newInboundCert(listen()) == second.cert);
+  }
+  SECTION("free loop")
+  {
+    constexpr int kRounds = 30;
+    constexpr int kRestarts = 3;
+    int changed = 0, unchanged = 0, notRunning = 0, shuttingDown = 0, other = 0;
+    for (int round = 0; round < kRounds; ++round)
+    {
+      const PemPair &inFile = round % 2 == 0 ? second : first;
+      files->certFile->replace(inFile.cert);
+      std::atomic<bool> done{false};
+      std::atomic<bool> answered{false};
+      std::atomic<int> starts{0};
+      std::thread reloader(
+        [&]
+        {
+          while (!done.load(std::memory_order_relaxed))
+          {
+            const auto result = engine.reloadTlsCertificates();
+            if (result.isOk()) { ++(result.value().changed ? changed : unchanged); }
+            else if (result.error().code == TransportError::ShuttingDown) { ++shuttingDown; }
+            else if (result.error().message == "engine not running") { ++notRunning; }
+            else { ++other; }
+            answered.store(true, std::memory_order_relaxed);
+            std::this_thread::sleep_for(1ms);
+          }
+        });
+      std::thread restarter(
+        [&]
+        {
+          // In half of the rounds one reload of the running engine comes first.
+          if (round % 4 >= 2) { waitFor([&] { return answered.load(std::memory_order_relaxed); }); }
+          for (int i = 0; i < kRestarts; ++i)
+          {
+            engine.stop();
+            if (engine.start().isOk()) { starts.fetch_add(1, std::memory_order_relaxed); }
+          }
+          done.store(true, std::memory_order_relaxed);
+        });
+      restarter.join();
+      reloader.join();
+      REQUIRE(starts.load() == kRestarts);
+      const auto last = engine.reloadTlsCertificates();
+      REQUIRE(last.isOk());
+      CHECK(last.value().leafPem == inFile.cert);
+      waitForQueue(engine);
+      CHECK(newInboundCert(listen()) == inFile.cert);
+    }
+    CHECK(other == 0);
+    WARN("T12: changed " << changed << ", unchanged " << unchanged << ", not running "
+                         << notRunning << ", shutting down " << shuttingDown);
+  }
+}
+
+TEST_CASE("T14 the checks of the other side still work after a reload", "[tls][reload][exchange]")
+{
+  TestPki pki;
+  const auto files = pki.leaf("iora-server", {"DNS:iora-server"});
+  const auto good = pki.leaf("good-client", {"DNS:good-client"});
+  const PemPair second = pemPair(*pki.leaf("iora-server", {"DNS:iora-server"}));
+  TransportConfig cfg = dualRoleConfig(pki, *files, *files);
+  cfg.serverTls.verifyPeerNames = {"good-client"};
+  cfg.serverTls.alpn = "sip/2";
+  MtlsServer srv(cfg);
+  putPair(*files, second);
+  requireChanged(srv.tx->reloadTlsCertificates(), second);
+  waitForQueue(*srv.tx);
+  const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+  CAPTURE(version);
+
+  SECTION("a client without a certificate") { expectServerRejects(version, srv, nullptr); }
+  SECTION("a client with another name")
+  {
+    const auto wrong = pki.leaf("wrong-client", {"DNS:wrong-client"});
+    expectServerRejects(version, srv, wrong.get());
+  }
+  SECTION("a good client")
+  {
+    BareTlsClient client(version, good.get());
+    offerAlpn(client, {"unknown", "sip/2"});
+    REQUIRE(client.connect(srv.port) == 1);
+    REQUIRE(echoes(client));
+    CHECK(selectedAlpn(client) == "sip/2");
+    CHECK(peerCertPem(client.ssl.get()) == second.cert);
+    client.closeClean();
+  }
+  SECTION("our client and a server of another CA")
+  {
+    TestPki otherPki;
+    const auto stranger = otherPki.leaf("iora-other", {"DNS:iora-other", "IP:127.0.0.1"});
+    RecordingTlsPeer peer(*stranger, pki.caFile->path, version);
+    openOutbound(srv, peer);
+    CHECK(peer.refused() == 1);
+    CHECK(waitFor([&] { return srv.closes.load() == 1; }));
+    CHECK(srv.connects.load() == 0);
+  }
 }
