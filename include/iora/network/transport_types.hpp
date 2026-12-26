@@ -405,7 +405,9 @@ using ConnectResult = Result<SessionId, TransportErrorInfo>;
 struct TlsReloadInfo
 {
   bool changed{false}; ///< true: the server or the client side has a new certificate
-  std::chrono::system_clock::time_point notAfter{}; ///< end date of the certificate in use after this call
+  /// End date of the certificate in use after this call; the largest value of the clock if it
+  /// cannot hold the date.
+  std::chrono::system_clock::time_point notAfter{};
   std::string leafPem; ///< that certificate, without its chain
 };
 using TlsReloadResult = Result<TlsReloadInfo, TransportErrorInfo>;

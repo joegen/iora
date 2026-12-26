@@ -155,15 +155,25 @@ inline std::string toPemKey(EVP_PKEY *k)
   return out;
 }
 
+inline bool writeFile(const std::string &path, const std::string &contents)
+{
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  f << contents;
+  f.close();
+  return f.good();
+}
+
 /// Puts \p contents at \p path with a rename: a reader sees the old file or the new one.
-inline void replaceFile(const std::string &path, const std::string &contents)
+/// Without an assertion, for destructors and for threads of a test.
+inline bool tryReplaceFile(const std::string &path, const std::string &contents)
 {
   const std::string next = path + ".new";
-  {
-    std::ofstream f(next, std::ios::binary | std::ios::trunc);
-    f << contents;
-  }
-  REQUIRE(::rename(next.c_str(), path.c_str()) == 0);
+  return writeFile(next, contents) && ::rename(next.c_str(), path.c_str()) == 0;
+}
+
+inline void replaceFile(const std::string &path, const std::string &contents)
+{
+  REQUIRE(tryReplaceFile(path, contents));
 }
 
 // Temp PEM file that unlinks itself.
@@ -175,9 +185,7 @@ struct TempPem
     static std::atomic<int> ctr{0};
     path = "/tmp/iora_tls_" + std::to_string(::getpid()) + "_" + std::to_string(ctr++) + "_" +
            tag + ".pem";
-    std::ofstream f(path, std::ios::binary);
-    f << contents;
-    f.close();
+    REQUIRE(writeFile(path, contents));
   }
   ~TempPem()
   {
@@ -220,8 +228,9 @@ struct TestPki
                              EVP_PKEY *key = nullptr)
   {
     if (key != nullptr) { REQUIRE(::EVP_PKEY_up_ref(key) == 1); }
-    auto lf = std::make_shared<Leaf>(Leaf{key != nullptr ? PkeyPtr(key, &::EVP_PKEY_free) : genKey(),
-                                          X509Ptr(nullptr, &::X509_free), nullptr, nullptr});
+    auto lf = std::make_shared<Leaf>(
+      Leaf{key != nullptr ? PkeyPtr(key, &::EVP_PKEY_free) : genKey(),
+           X509Ptr(nullptr, &::X509_free), nullptr, nullptr});
     lf->cert = makeCert(lf->key.get(), signer ? signer : caCert.get(),
                         signerKey ? signerKey : caKey.get(), cn, sans, false, notBeforeSec,
                         notAfterSec, extKeyUsage);
@@ -248,10 +257,10 @@ struct TestPki
 // Server-side mTLS: an iora LISTENER with serverTls.verifyPeer requires AND verifies a
 // client certificate, and accepts session resumption. The iora SERVER is the unit under
 // test; the client is bare OpenSSL pinned to one TLS version.
-inline TransportConfig makeMtlsServerConfig(const TestPki::Leaf &serverLeaf, const std::string &caFile,
-                                     bool verifyPeer,
-                                     const std::vector<std::string> &names = {},
-                                     unsigned flags = kHttpsHostFlags)
+inline TransportConfig makeMtlsServerConfig(const TestPki::Leaf &serverLeaf,
+                                            const std::string &caFile, bool verifyPeer,
+                                            const std::vector<std::string> &names = {},
+                                            unsigned flags = kHttpsHostFlags)
 {
   TransportConfig cfg{};
   cfg.serverTls.enabled = true;
@@ -481,7 +490,7 @@ inline void expectServerAccepts(int version, MtlsServer &srv, const TestPki::Lea
 
 constexpr char kClientCertMarker[] = "(client certificate:";
 
-std::string clientCertReason(long verifyError)
+inline std::string clientCertReason(long verifyError)
 {
   return std::string(kClientCertMarker) + " " + ::X509_verify_cert_error_string(verifyError) +
          ")";
@@ -520,24 +529,15 @@ public:
       REQUIRE(::SSL_CTX_set1_client_sigalgs_list(_ctx.get(), clientSigalgs) == 1);
     }
 
-    _listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    REQUIRE(_listener >= 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t length = sizeof(address);
-    REQUIRE(::bind(_listener, reinterpret_cast<sockaddr *>(&address), length) == 0);
-    REQUIRE(::listen(_listener, 128) == 0);
-    REQUIRE(::getsockname(_listener, reinterpret_cast<sockaddr *>(&address), &length) == 0);
-    _port = ntohs(address.sin_port);
+    _listener = testnet::bindLoopbackV4Ephemeral(SOCK_STREAM, _port);
+    REQUIRE(::listen(_listener.get(), 128) == 0);
     _acceptor = std::thread([this] { acceptAll(); });
   }
 
   ~RecordingTlsPeer()
   {
-    ::shutdown(_listener, SHUT_RDWR);
+    ::shutdown(_listener.get(), SHUT_RDWR);
     _acceptor.join();
-    ::close(_listener);
     {
       std::lock_guard<std::mutex> lk(_mutex);
       for (int fd : _open) { ::shutdown(fd, SHUT_RDWR); }
@@ -564,7 +564,7 @@ private:
   {
     while (true)
     {
-      const int fd = ::accept4(_listener, nullptr, nullptr, SOCK_CLOEXEC);
+      const int fd = ::accept4(_listener.get(), nullptr, nullptr, SOCK_CLOEXEC);
       if (fd < 0) { return; }
       {
         std::lock_guard<std::mutex> lk(_mutex);
@@ -605,7 +605,7 @@ private:
 
   std::unique_ptr<SSL_CTX, decltype(&::SSL_CTX_free)> _ctx{::SSL_CTX_new(::TLS_server_method()),
                                                           &::SSL_CTX_free};
-  int _listener{-1};
+  testnet::ScopedFd _listener;
   std::uint16_t _port{0};
   std::mutex _mutex;
   std::vector<int> _open;
@@ -639,8 +639,7 @@ public:
 
   void addFile(const std::string &file, const std::string &contents)
   {
-    std::ofstream f(_root / "archive" / file, std::ios::binary);
-    f << contents;
+    REQUIRE(writeFile((_root / "archive" / file).string(), contents));
   }
   void removeLink(const std::string &link) { std::filesystem::remove(_root / "live" / link); }
   void createLink(const std::string &link, const std::string &file)
@@ -671,7 +670,7 @@ public:
     // reader go on; after the rename a new reader finds the normal file; the close ends the
     // contents for a reader of the pipe.
     const int release = ::open(_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    replaceFile(_path, _normal);
+    if (!tryReplaceFile(_path, _normal)) { ::unlink(_path.c_str()); }
     closeWriter();
     if (release >= 0) { ::close(release); }
     if (_reader.joinable()) { _reader.join(); }
@@ -680,7 +679,7 @@ public:
   HeldFile(const HeldFile &) = delete;
   HeldFile &operator=(const HeldFile &) = delete;
 
-  void read(std::function<void()> reader) { _reader = std::thread(std::move(reader)); }
+  void startReader(std::function<void()> reader) { _reader = std::thread(std::move(reader)); }
 
   /// True when a reader is inside. Then the normal file is in place for everybody else.
   bool waitForReader(std::chrono::milliseconds timeout = 5000ms)

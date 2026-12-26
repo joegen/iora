@@ -33,7 +33,6 @@
 #include "transport_test_seam.hpp" // TransportEngineInjector::withEngine (fault-injection)
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -42,18 +41,14 @@
 #include <thread>
 #include <vector>
 
-#include <fstream>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <openssl/err.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 using namespace iora::network;

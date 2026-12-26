@@ -28,11 +28,13 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <shared_mutex>
 #include <stdexcept>
@@ -338,7 +340,7 @@ public:
   TlsReloadResult reloadTlsCertificates() override
   {
     TlsReloadLog log;
-    TlsReloadResult result = reloadTlsLocked(log);
+    TlsReloadResult result = reloadTls(log);
     // A log handler is user code: only now, without the mutex.
     if (!log.refusal.empty())
     {
@@ -4222,8 +4224,10 @@ private:
       // trusting only the root CA cannot build a path and rejects the handshake
       // (e.g. MS Teams Direct Routing requires the full chain). The chain variant
       // is PEM-only and is equivalent to the leaf-only load for a single-cert file.
-      if (::SSL_CTX_use_certificate_chain_file(ctx.get(), _config.serverTls.certFile.c_str()) != 1 ||
-          ::SSL_CTX_use_PrivateKey_file(ctx.get(), _config.serverTls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
+      if (::SSL_CTX_use_certificate_chain_file(ctx.get(),
+                                               _config.serverTls.certFile.c_str()) != 1 ||
+          ::SSL_CTX_use_PrivateKey_file(ctx.get(), _config.serverTls.keyFile.c_str(),
+                                        SSL_FILETYPE_PEM) != 1)
       {
         problem = "load server cert/key failed";
         return nullptr;
@@ -4381,7 +4385,8 @@ private:
         problem = "Client key file not readable: " + _config.clientTls.keyFile;
         return nullptr;
       }
-      if (::SSL_CTX_use_PrivateKey_file(ctx.get(), _config.clientTls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
+      if (::SSL_CTX_use_PrivateKey_file(ctx.get(), _config.clientTls.keyFile.c_str(),
+                                        SSL_FILETYPE_PEM) != 1)
       {
         problem = "client load key failed";
         return nullptr;
@@ -4446,7 +4451,7 @@ private:
     }
   };
 
-  struct TlsCertsInUse
+  struct TlsCertsBySide
   {
     TlsCertValues server;
     TlsCertValues client;
@@ -4495,6 +4500,10 @@ private:
 
   static std::string utcText(std::chrono::system_clock::time_point when)
   {
+    if (when == std::chrono::system_clock::time_point::max())
+    {
+      return "a date after 2262";
+    }
     const std::time_t seconds = std::chrono::system_clock::to_time_t(when);
     std::tm parts{};
     ::gmtime_r(&seconds, &parts);
@@ -4521,7 +4530,7 @@ private:
     return values;
   }
 
-  static TlsReloadInfo reloadInfo(const TlsCertsInUse &certs, bool changed)
+  static TlsReloadInfo reloadInfo(const TlsCertsBySide &certs, bool changed)
   {
     const TlsCertValues &shown = certs.server.leafPem.empty() ? certs.client : certs.server;
     return TlsReloadInfo{changed, shown.notAfter, shown.leafPem};
@@ -4560,7 +4569,8 @@ private:
     _tlsReloadOpen = open;
   }
 
-  TlsReloadResult reloadTlsLocked(TlsReloadLog &log)
+  /// Takes _tlsReloadMutex; leaves the log lines to the caller.
+  TlsReloadResult reloadTls(TlsReloadLog &log)
   {
     const auto refuse = [&log](const std::string &reason)
     {
@@ -4593,7 +4603,7 @@ private:
       return refuse(problem);
     }
 
-    TlsCertsInUse now{certValues(contexts->server), certValues(contexts->client)};
+    TlsCertsBySide now{certValues(contexts->server), certValues(contexts->client)};
     if (now.server.leafPem.empty() && now.client.leafPem.empty())
     {
       return TlsReloadResult::err(
@@ -4631,12 +4641,12 @@ private:
     }
     // The closure is the only owner: after the swap it frees the old contexts on the I/O
     // thread, and if it is never queued, the new ones here.
-    std::function<void()> exchange = [this, contexts = std::move(contexts)]
-    {
-      _sslSrv.swap(contexts->server);
-      _sslCli.swap(contexts->client);
-    };
-    if (!runOnIoThread(std::move(exchange)))
+    if (!runOnIoThread(
+          [this, contexts = std::move(contexts)]
+          {
+            _sslSrv.swap(contexts->server);
+            _sslCli.swap(contexts->client);
+          }))
     {
       return TlsReloadResult::err(
         TransportErrorInfo{TransportError::ShuttingDown, "exchange not queued"});
@@ -4674,7 +4684,7 @@ private:
       return false;
     }
     // Without _tlsReloadMutex: start() has closed the reload.
-    _tlsInUse = TlsCertsInUse{certValues(_sslSrv), certValues(_sslCli)};
+    _tlsInUse = TlsCertsBySide{certValues(_sslSrv), certValues(_sslCli)};
     return true;
   }
 
@@ -4810,7 +4820,7 @@ private:
   std::vector<unsigned char> _alpnPref;
   std::mutex _tlsReloadMutex;  // puts reloads in order; see the lock order above
   bool _tlsReloadOpen{false};  // guarded by _tlsReloadMutex; true from the end of start()
-  TlsCertsInUse _tlsInUse;     // guarded by _tlsReloadMutex; initTls() fills it while closed
+  TlsCertsBySide _tlsInUse;     // guarded by _tlsReloadMutex; initTls() fills it while closed
 
   // Sticky fatal (for start/init failures)
   mutable std::mutex _fatalMx;
