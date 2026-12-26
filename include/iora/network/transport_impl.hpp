@@ -860,6 +860,16 @@ inline bool Transport::isOnIoThread() const noexcept
   return _impl && _impl->engine && _impl->engine->isOnIoThread();
 }
 
+inline TlsReloadResult Transport::reloadTlsCertificates()
+{
+  if (!_impl || !_impl->engine)
+  {
+    return TlsReloadResult::err(
+      TransportErrorInfo{TransportError::Config, "transport not initialized"});
+  }
+  return _impl->engine->reloadTlsCertificates();
+}
+
 inline TransportErrorInfo Transport::lastError() const
 {
   if (!_impl || !_impl->engine)

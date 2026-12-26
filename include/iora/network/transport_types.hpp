@@ -400,6 +400,16 @@ using StartResult = Result<void, TransportErrorInfo>;
 using ListenResult = Result<ListenerId, TransportErrorInfo>;
 using ConnectResult = Result<SessionId, TransportErrorInfo>;
 
+/// \brief Answer of Transport::reloadTlsCertificates(). Describes the server certificate; if
+/// the server side has none, the client certificate.
+struct TlsReloadInfo
+{
+  bool changed{false}; ///< true: the server or the client side has a new certificate
+  std::chrono::system_clock::time_point notAfter{}; ///< end date of the certificate in use after this call
+  std::string leafPem; ///< that certificate, without its chain
+};
+using TlsReloadResult = Result<TlsReloadInfo, TransportErrorInfo>;
+
 // Sentinel default for the primary sync ops' `timeout` parameter: a negative
 // duration means "use TransportConfig::defaultSyncTimeout", resolved at the top of
 // each op's definition (where the config is available). SIP presets tune

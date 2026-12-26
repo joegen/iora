@@ -310,6 +310,15 @@ public:
   /// specific accessor; not part of the ITransport interface.
   bool isOnIoThread() const noexcept;
 
+  /// \brief Reads the certificate, key and CA files of the configuration again.
+  ///
+  /// On success, connections that are accepted or opened from now on use them; open
+  /// connections and running handshakes go on with the old certificate. On an error nothing
+  /// changes. An unchanged certificate is a success with changed=false, so this may be called
+  /// as often as wanted. Reads files: do not call it on the I/O thread or in a callback.
+  /// Thread-safe. Transport-specific; not part of the ITransport interface.
+  TlsReloadResult reloadTlsCertificates();
+
   ListenResult addListener(const std::string &bindIp, std::uint16_t port,
                            TlsMode tls = TlsMode::None) override;
   ConnectResult connect(const std::string &host, std::uint16_t port,

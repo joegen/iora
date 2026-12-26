@@ -83,6 +83,13 @@ public:
   virtual bool isRunning() const = 0;
   virtual TransportErrorInfo lastError() const = 0;
 
+  /// \brief See Transport::reloadTlsCertificates(). Default: this engine has no TLS.
+  virtual TlsReloadResult reloadTlsCertificates()
+  {
+    return TlsReloadResult::err(
+      TransportErrorInfo{TransportError::Config, "no TLS on this engine"});
+  }
+
   // Connection management
   virtual ListenResult addListener(const std::string &bindIp, std::uint16_t port,
                                    TlsMode tlsMode) = 0;
