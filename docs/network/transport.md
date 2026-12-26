@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 1.22 |
-| **Date** | 2026-12-23 |
+| **Version** | 1.23 |
+| **Date** | 2026-12-26 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/network/transport.hpp` |
 | **Namespace** | `iora::network` |
@@ -40,6 +40,7 @@
 | 1.20 | 2026-10-23 | **v4-mapped presentation is uniform across engines** (tracker 2026-10-04-3). `getRemoteAddress`, the `onAccept`/`onConnect` address (UDP and TCP/TLS) and the `TcpEngine` `getLocalAddress`/`getListenerAddress` now present a v4-mapped address as bare IPv4 via `unmappedAddressFromSockaddr`, like the UDP local getters since 1.16. The engines' private `addressFromSockaddr` forwarders are removed. Internal keys and send paths keep the v4-mapped form. Removed the DP7 asymmetry note (§3.14 limitation (4), §API). |
 | 1.21 | 2026-12-20 | **Server-side client-certificate name check** (tracker 2026-12-20-1). New `TlsConfig` fields `verifyPeerNames` and `verifyPeerNameFlags` (server role only). When `serverTls.verifyPeerNames` is set, an accepted TLS connection succeeds only if the client certificate matches one of the names; otherwise the handshake fails and the close message ends with `(client certificate: <reason>)`. Invalid lists fail `start()` with a `Config` error. §7.4 documents the rule. |
 | 1.22 | 2026-12-23 | **`maxSessions` also refuses outgoing TCP/TLS connects** (tracker 2026-09-16-2). Until now the TCP engine applied the limit only to accepted connections, although outgoing ones counted too. At the limit `connect()` now ends with one `onClose(ResourceLimit, "session cap reached")`, as on UDP, and one `onError`; no socket is created. Accepted and outgoing sessions share one count. Nothing changes with the default `0`. A program that sets `maxSessions` on a TCP/TLS transport and also connects out must size it for both. The code table in §3.5 now lists `ResourceLimit` and `NotConnected`. Corrected: §4.2 and the send-validation row of §9 said that only TCP accepts a send before `onConnect`. |
+| 1.23 | 2026-12-26 | **A running transport takes a renewed TLS certificate** (tracker 2026-12-26-18). New `Transport::reloadTlsCertificates()` with `TlsReloadInfo`/`TlsReloadResult` (§2.5, §6.3, §7.4, §8.2, §8.3): new connections use the new certificate, open connections go on, a bad file changes nothing. **ALPN repaired:** the server now answers with exactly one name, chosen by its own order, and ends the handshake when no name is common (§7.4). Corrected: `verifyPeerNames` are set again on each new server context, not only in `start()`. |
 
 ---
 
@@ -82,7 +83,7 @@ transport.hpp (public -- lightweight; forward-declares detail::EngineBase, no en
 |     |-- TlsClientOptions           (per-connection SNI + cert-identity verification; data-only)
 |     |-- TransportAddress, TransportEvent, CancellationToken, ReadMode
 |     |-- Protocol / TlsMode / TransportError / ErrorSeverity enums
-|     |-- Result<T,E> aliases        (StartResult, ListenResult, ConnectResult, SendResult, ReceiveResult)
+|     |-- Result<T,E> aliases        (StartResult, ListenResult, ConnectResult, SendResult, ReceiveResult, TlsReloadResult)
 |     |-- Callback typedefs          (Accept/Connect/Data/Close/Error/SendComplete/SessionCleanup)
 |     |-- SessionId / ListenerId / ObserverId aliases  (all std::uint64_t)
 |     |-- kUseConfigSyncTimeout / kFallbackSyncTimeout   (sync-op timeout sentinels)
@@ -105,6 +106,7 @@ transport.hpp (public -- lightweight; forward-declares detail::EngineBase, no en
       |-- static tcp(config) / udp(config)        -> std::shared_ptr<Transport>   (only public ctor surface)
       |-- static withEngine(engine, config)       -> std::shared_ptr<Transport>   (private DI/test seam)
       |-- isOnIoThread()                          (Transport-specific; NOT on ITransport)
+      |-- reloadTlsCertificates()                 (Transport-specific; NOT on ITransport)
       `-- struct Impl (pimpl -- all internal state; see 3.13)
 
 transport_impl.hpp (include in exactly ONE .cpp file)
@@ -172,7 +174,7 @@ sequenceDiagram
 
 | Thread | Responsibility |
 |---|---|
-| Caller / application thread | Calls the public API (`start`, `addListener`, `connect`, `send`, the sync ops, callback setters, `observe`, introspection). Sends enqueue a command to the I/O thread via eventfd; the rest acquire a Transport-level lock briefly. |
+| Caller / application thread | Calls the public API (`start`, `addListener`, `connect`, `send`, the sync ops, callback setters, `observe`, introspection). Sends enqueue a command to the I/O thread via eventfd; the rest acquire a Transport-level lock briefly. `reloadTlsCertificates` reads files on this thread (§7.4). |
 | Engine I/O thread (one per engine) | Runs the epoll loop, performs socket I/O, and fires the engine `Callbacks` into `Transport`'s dispatch handlers. Every user callback runs on this thread. |
 | First caller of a sync op | Blocks on a `std::condition_variable` under `syncMutex` until the I/O thread signals completion (or timeout). `connectSync`, `receiveSync`, and now `sendSync` all park this way. |
 
@@ -187,6 +189,7 @@ All fallible `Transport` operations return `Result<T, TransportErrorInfo>` via t
 | `ConnectResult` | `Result<SessionId, TransportErrorInfo>` | `connect()`, `connectSync()`, `connectViaListener()`, `connectSyncCancellable()`, `connectWith()` |
 | `SendResult` | `Result<std::size_t, TransportErrorInfo>` | `sendSync()`, `SendCompleteCallback` |
 | `ReceiveResult` | `Result<std::size_t, TransportErrorInfo>` | `receiveSync()`, `receiveSyncCancellable()` |
+| `TlsReloadResult` | `Result<TlsReloadInfo, TransportErrorInfo>` | `reloadTlsCertificates()` |
 
 ```cpp
 transport->addListener("0.0.0.0", 5060)
@@ -796,6 +799,7 @@ The declared order is `callbackMutex (1) -> syncMutex (2) -> observerMutex (3) -
 | `getReadMode` / `getSessionData` / `setSessionData` | single-shot `syncMutex` / `userDataMutex` | No CV wait. |
 | `observe` / `unobserve` | single-shot `observerMutex` | Id counter is a relaxed atomic. |
 | `getListenerAddress/getLocalAddress/getRemoteAddress` / `getStats` | engine `shared_lock` (introspection) / engine internal | Near-zero contention; the I/O thread takes the write lock at session/listener map mutations **and to publish a captured `localSrc` in `adoptWildcardVia`** (iora/2026-10-04-2), so `getLocalAddress`'s cross-thread read of `localSrc` is well-defined. Reader sections are O(1) + at most one `getsockname`/`getpeername`; no blocking/callback under the lock. |
+| `reloadTlsCertificates` | no Transport lock; the engine mutex `_tlsReloadMutex`, held while the files are read; then one command to the I/O thread | A `start()` after a `stop()` can wait for a reload that is still running; `stop()` does not wait. The guard of §6.6 does not cover this call: on the I/O thread it does not throw, but it blocks all connections while it reads files. See §7.4. |
 
 ### 6.4 Copy-then-invoke / copy-then-iterate (the core invariant)
 
@@ -803,7 +807,7 @@ The single most important rule: **no user-facing lock is held during callback in
 
 ### 6.5 Engine vs Transport lock domains
 
-- **User threads** either enqueue a command to the I/O thread (send/close/connect/addListener) or acquire a Transport lock briefly (observe/setSessionData/setReadMode/getReadMode). Address introspection takes the engine's `shared_lock`.
+- **User threads** either enqueue a command to the I/O thread (send/close/connect/addListener) or acquire a Transport lock briefly (observe/setSessionData/setReadMode/getReadMode). Address introspection takes the engine's `shared_lock`. `reloadTlsCertificates` first reads files under an engine mutex and then enqueues (§6.3).
 - **The I/O thread** may hold engine-internal locks while firing an engine callback; the Transport dispatch handler then acquires a Transport lock **briefly** to copy state, **releases** it, and invokes user code with **zero locks held**.
 
 Effective order: engine-internal locks (I/O thread) -> Transport locks (briefly, in the dispatch handlers). This is acyclic because user threads never take the engine's callback lock, and the I/O thread releases every lock before invoking user code.
@@ -887,10 +891,47 @@ All fields are members of `TransportConfig` (`transport_types.hpp`). `std::chron
 
 **`verifyPeerNames` — client-certificate name check (server role).** When `serverTls.verifyPeerNames` is non-empty, an accepted connection succeeds only if the client certificate matches at least one listed name. Empty (the default) means no name check, exactly as before.
 - **Match rule.** OpenSSL compares each name with the certificate's subjectAltName dNSName entries (`X509_check_host`), case-insensitively. A certificate matches if any of its dNSNames matches any listed name. IP and URI SANs never match. With the provided constants (`kHttpsHostFlags`, `kSipHostFlags`, `kSipHostFlagsAllowWildcards`, which all set `X509_CHECK_FLAG_NEVER_CHECK_SUBJECT`) the CN is never used; a custom bitmask without that flag lets OpenSSL fall back to the CN of a certificate that has no dNSName SAN, and a bitmask that also sets `X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT` makes OpenSSL check the CN even when dNSName SANs are present. Each name is compared as written: write it without a trailing dot (unlike `TlsClientOptions::verifyName`, a trailing `.` is not removed), and write an internationalized name as an A-label (`xn--...`). `verifyPeerNameFlags` sets the wildcard rule: the default `kHttpsHostFlags` (the generic RFC 9525 rule) lets a full-label wildcard SAN such as `*.example.com` cover exactly one left-most label and rejects partial wildcards; `kSipHostFlags` rejects every wildcard SAN (RFC 5922 §7.2); `kSipHostFlagsAllowWildcards` accepts full and partial wildcard SANs.
-- **When it runs.** The names are set once on the server `SSL_CTX` in `start()`, and every accepted connection inherits them. The check runs inside the TLS handshake, together with the chain check. A rejected client is handled like any other server-side handshake failure: `onAccept` has fired, `onConnect` and `onData` never fire, the session closes with `TLSHandshake` (`sysErrno` 0), and `tlsFailures` is incremented. Session resumption still works for a matching client.
+- **When it runs.** The names are set on each new server `SSL_CTX` (in `start()` and at a certificate reload), and every accepted connection inherits them. The check runs inside the TLS handshake, together with the chain check. A rejected client is handled like any other server-side handshake failure: `onAccept` has fired, `onConnect` and `onData` never fire, the session closes with `TLSHandshake` (`sysErrno` 0), and `tlsFailures` is incremented. Session resumption still works for a matching client.
 - **Close message.** When names are set and certificate verification failed, the close message ends with `(client certificate: <reason>)`, where `<reason>` is `X509_verify_cert_error_string` of the verify result — for example `hostname mismatch`. OpenSSL reports only the first verify error. It checks the issuer chain and the certificate purpose before the name, so a client from another CA or one without `clientAuth` reports that error instead of `hostname mismatch`. It checks validity dates and signatures after the name, so an expired certificate whose name also does not match reports `hostname mismatch`; after the name is fixed, the next attempt reports `certificate has expired`. A client that presents no certificate gets no suffix. Client-role (outbound) failures never get the suffix.
-- **Config errors.** These checks run only when `start()` builds the server TLS context (`serverTls.enabled` and `serverTls.defaultMode == TlsMode::Server`). Without that context the engine accepts no TLS connection, so the list is ignored and is not checked. `start()` fails with `TransportError::Config`, and the message names `serverTls.verifyPeerNames`, when names are set without `verifyPeer`, or when an entry is empty, starts with `.`, contains `*`, or is refused by OpenSSL (for example an embedded NUL). Entry errors name the index, e.g. `serverTls.verifyPeerNames[1] contains '*'`. A leading `.` is refused because OpenSSL would then accept a certificate for any sub-domain of the name, at any depth. A `*` is refused because OpenSSL does not treat a `*` in a listed name as a pattern: it matches it as a plain character, so the entry `*.example.com` would accept a certificate whose SAN is the wildcard `*.example.com`, even with `kSipHostFlags`, which rejects wildcard SANs.
+- **Config errors.** These checks run only when the server TLS context is built, first in `start()` (`serverTls.enabled` and `serverTls.defaultMode == TlsMode::Server`). Without that context the engine accepts no TLS connection, so the list is ignored and is not checked. `start()` fails with `TransportError::Config`, and the message names `serverTls.verifyPeerNames`, when names are set without `verifyPeer`, or when an entry is empty, starts with `.`, contains `*`, or is refused by OpenSSL (for example an embedded NUL). Entry errors name the index, e.g. `serverTls.verifyPeerNames[1] contains '*'`. A leading `.` is refused because OpenSSL would then accept a certificate for any sub-domain of the name, at any depth. A `*` is refused because OpenSSL does not treat a `*` in a listed name as a pattern: it matches it as a plain character, so the entry `*.example.com` would accept a certificate whose SAN is the wildcard `*.example.com`, even with `kSipHostFlags`, which rejects wildcard SANs.
 - `verifyPeerNames` on `clientTls` has no effect: outbound identity is per connection (`TlsClientOptions::verifyName`).
+
+**`alpn` — protocol names.** A list of names, separated by `;`, for example `h2;http/1.1`. Empty means no ALPN. Write no spaces: a space becomes part of the name. Names are compared byte for byte, so upper and lower case count. An empty name, or one longer than 255 bytes, is left out without an error. `Transport` has no call that gives the chosen name.
+- **Client role.** The names are offered to the server in this order. The connection also succeeds when the server answers without a name.
+- **Server role.** The server answers with exactly one name: the first name of its own list that the client also offers (RFC 7301 §3.2). The order of the client does not matter. When the client offers ALPN but no name is common, the server ends the handshake with the alert `no_application_protocol`. A client that offers no ALPN is accepted.
+
+**Certificate reload — `Transport::reloadTlsCertificates()`.** A running TCP/TLS transport takes a renewed certificate without a restart:
+
+```cpp
+// Lives as long as the transport.
+std::chrono::system_clock::time_point endDate{};
+
+// On a worker thread: once right after start(), then every few minutes.
+const auto result = transport->reloadTlsCertificates();
+if (result.isOk())
+{
+  endDate = result.value().notAfter;
+}
+else
+{
+  // Nothing was exchanged. result.error().message says why.
+}
+if (endDate < std::chrono::system_clock::now() + std::chrono::hours(24 * 10))
+{
+  // Warn: the certificate in use ends soon or has ended, or no call has succeeded yet.
+}
+```
+
+- **What it does.** It reads the files that the configuration names (`certFile`, `keyFile`, `caFile`) again and builds new TLS contexts from them. Connections that are accepted or opened from then on use the new certificate. Open connections and running handshakes go on with the old one. The server and the client side change together, or neither does. Only `Transport` has this call: `HttpServer` and `WebSocketServer` still need a restart for a new certificate.
+- **The answer.** `TlsReloadInfo` describes the certificate that is in use after the call: `changed`, `notAfter` and `leafPem` (the certificate without its chain). It is the server certificate; if the server side has none, the client certificate. If both sides have a certificate, the end date of the client certificate is not in the answer. When it comes from another file, watch that file yourself. `changed` is true when the server or the client side has a new certificate or a new chain; each changed side then gets one log line with its new and its old end date. An end date that the clock cannot hold (after 2262) is given as `time_point::max()`.
+- **Unchanged files.** The answer is a success with `changed == false`, no log line is written, and nothing is exchanged. So the call can be made as often as wanted. This is also the answer when the certificate in use has ended, so check the end date after every call.
+- **Bad files.** A missing or unreadable file, a file cut inside a certificate or a key, a key that does not fit, a CA file that cannot be loaded, or a new certificate that has ended or is not valid yet: the call returns `TransportError::Config` with the reason, one warning is logged, and the old certificate stays in use. The next call tries again. An error holds no end date: keep the one from the last good answer, as in the example. Repair the files soon: a restart reads them too, and `start()` can then fail. `lastError()` and `onError` are not used.
+- **Not checked.** The engine does not check whether a new certificate suits your peers: its names, its kind of key (RSA or ECDSA), its purpose (extendedKeyUsage), and whether its intermediate certificates are complete (§10) and valid. A certificate that ends earlier than the old one is accepted too. With a wrong certificate the call succeeds, and new connections fail later. Check at least the names, for example with `X509_check_host` on `leafPem`.
+- **Other errors, without a log line.** `Config` "engine not running" (before `start()`, after `stop()`, and while `start()` runs), "no certificate on this engine", and "no TLS on this engine" (UDP); `ShuttingDown` when the engine stops during the call or the exchange cannot be queued.
+- **CA files.** `caFile` and `caPath` are used only with `verifyPeer`. A new `caFile` alone is answered with `changed == false` and is not used until the next new certificate or a restart. But a `caFile` that cannot be loaded is an error at every call, also when the certificate is unchanged. `caPath` is different: OpenSSL searches this folder while it verifies a peer. A CA that is added there under its hash name needs no reload. A CA that was already found there stays trusted until the next new certificate or a restart. A missing folder gives no error.
+- **Sessions.** A TLS session from before the exchange is not resumed. The client gets a full handshake with the new certificate.
+- **Threads.** The call is thread-safe, also beside `start()` and `stop()`, and two calls run one after the other. It reads files on the thread of the caller: do not call it on the I/O thread or in a callback. It returns when the exchange is queued. A `connect()` after the call uses the new certificate; a connection that is accepted in the same moment can still get the old one.
+- **The files.** `certFile` holds the certificate first and then its intermediate certificates; with certbot this is `fullchain.pem`, not `cert.pem`. Write each new file under a temporary name in the same folder and rename it, or switch links as certbot does. Certificate and key are two files, so a call between the two steps can find a pair that does not fit. It returns an error and logs one warning. This is harmless: the next call takes the new pair. Only an error that stays is a fault. The process needs read access at every call, not only at `start()`; with certbot to `live/` and to `archive/`, because `live/` holds only links. In a container, mount the folders and not a single file: after a rename, a single mounted file still shows the old content.
 
 `TransportStats` snapshot fields (all counters start at `0`): `accepted`, `connected`, `closed`, `errors`, `tlsHandshakes`, `tlsFailures`, `bytesIn`, `bytesOut`, `epollWakeups`, `commands`, `gcRuns`, `gcClosedIdle`, `gcClosedAged`, `backpressureCloses` (`std::uint64_t`); `sessionsCurrent`, `sessionsPeak` (`std::size_t`); `batchingStats` (`std::optional<BatchProcessingStats>`).
 
@@ -1049,6 +1090,9 @@ public:
   // Transport-specific accessor (NOT on ITransport): race-free I/O-thread query.
   bool isOnIoThread() const noexcept;
 
+  // Transport-specific (NOT on ITransport): use renewed certificate files (§7.4).
+  TlsReloadResult reloadTlsCertificates();
+
   // All ITransport methods overridden. `using ITransport::connect / connectSync /
   // send / sendAsync` keep the base overloads visible (no hiding).
 
@@ -1079,6 +1123,15 @@ using ListenResult  = Result<ListenerId, TransportErrorInfo>;
 using ConnectResult = Result<SessionId, TransportErrorInfo>;
 using SendResult    = Result<std::size_t, TransportErrorInfo>;
 using ReceiveResult = Result<std::size_t, TransportErrorInfo>;
+
+// Answer of Transport::reloadTlsCertificates() (§7.4).
+struct TlsReloadInfo
+{
+  bool changed{false};
+  std::chrono::system_clock::time_point notAfter{};
+  std::string leafPem;
+};
+using TlsReloadResult = Result<TlsReloadInfo, TransportErrorInfo>;
 
 using AcceptCallback         = std::function<void(SessionId, const TransportAddress &)>;
 using ConnectCallback        = std::function<void(SessionId, const TransportAddress &)>;
@@ -1141,6 +1194,7 @@ static constexpr unsigned kSipHostFlags   = 0x2u | 0x20u;   // RFC 5922: NO_WILD
 | **`ReadMode::Disabled` on UDP still incurs `recv()`** | UDP multiplexes many virtual sessions over one shared socket, so `setReadEnabled` cannot remove `EPOLLIN` for a single session; disabled UDP sessions still `recv()` and drop the data at the dispatch handler. TCP removes `EPOLLIN` and avoids the syscall. | By design (shared-socket UDP). |
 | **`BufferOverflow` is terminal per session** | Once a `Sync`-mode append exceeds `maxSyncReceiveBuffer`, the buffer's overflow flag is set and never cleared (dropped bytes corrupt the stream irrecoverably); a retry re-reports `BufferOverflow`. The caller **must** close the session. | By design (N-2). |
 | **`maxSessions == 0` leaves per-session receive memory unbounded on a stream transport** | `maxSessions` is the only bound on aggregate per-session receive memory; `0` (the default) means the effective ceiling is the process fd limit. Set it explicitly on untrusted stream transports. The limit then also refuses your own outgoing connects, because both kinds share one count. | By design; document + set per deployment. |
+| **A certificate file cut between two certificates is loaded** | `reloadTlsCertificates()` and `start()` accept a file that ends exactly between two certificates, because it is a complete, shorter chain. New connections then lack the intermediate certificate, and a peer that does not know it refuses them. The next reload with the whole file repairs it. | By design: a chain can be shorter on purpose. Write files with a rename (§7.4). |
 | **`IoResult` alias not defined** | `using IoResult = Result<void, TransportErrorInfo>` is deferred because the legacy `IoResult` struct still exists in `transport_types.hpp` (used only by `TcpEngine::lastFatalError()`). | Future: add when the legacy struct is removed. |
 | **Batching stats are not thread-safe** | `BatchProcessingStats` fields are plain integers; a `getStats()` read while the I/O thread updates them can tear. Suitable for monitoring only. | Accept: monitoring-only, never used for synchronization. |
 | **Batching delay floors at 1 ms** | `epoll_wait` has millisecond granularity, so a sub-millisecond `maxBatchDelay` rounds up to 1 ms. | Accept: `epoll_wait` limitation; `io_uring` would be needed for microsecond precision. |
