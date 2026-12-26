@@ -4312,27 +4312,21 @@ private:
           [](SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
              unsigned int inlen, void *arg) -> int
           {
-            auto *pref = static_cast<std::vector<unsigned char> *>(arg);
-            if (pref && !pref->empty() && in && inlen > 0)
+            const auto &own = *static_cast<const std::vector<unsigned char> *>(arg);
+            if (own.empty())
             {
-              // Minimal: pick the first protocol advertised by the client.
-              // (Replace with real preference matching if needed.)
-              const unsigned char *p = in;
-              unsigned int left = inlen;
-              while (left > 0)
-              {
-                unsigned int l = *p++;
-                if (l > 0 && left >= (1 + l))
-                {
-                  *out = p - 1;
-                  *outlen = (unsigned char)(l + 1);
-                  return SSL_TLSEXT_ERR_OK;
-                }
-                p += l;
-                left -= (1 + l);
-              }
+              return SSL_TLSEXT_ERR_NOACK;
             }
-            return SSL_TLSEXT_ERR_NOACK;
+            // Our list first: its order decides (RFC 7301 section 3.2).
+            unsigned char *selected = nullptr;
+            if (::SSL_select_next_proto(&selected, outlen, own.data(),
+                                        static_cast<unsigned int>(own.size()), in,
+                                        inlen) != OPENSSL_NPN_NEGOTIATED)
+            {
+              return SSL_TLSEXT_ERR_ALERT_FATAL;
+            }
+            *out = selected;
+            return SSL_TLSEXT_ERR_OK;
           },
           &_alpnPref);
       }

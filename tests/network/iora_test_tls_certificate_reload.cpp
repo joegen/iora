@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 
 using namespace iora::network;
 using namespace std::chrono_literals;
@@ -161,4 +163,72 @@ TEST_CASE("test parts: a named pipe holds the start of an engine", "[tls][reload
     CHECK(started.load());
   }
   engine.stop();
+}
+
+namespace
+{
+/// The names in the form of the TLS extension: a length byte before each.
+std::vector<unsigned char> alpnWire(const std::vector<std::string> &names)
+{
+  std::vector<unsigned char> wire;
+  for (const std::string &name : names)
+  {
+    wire.push_back(static_cast<unsigned char>(name.size()));
+    wire.insert(wire.end(), name.begin(), name.end());
+  }
+  return wire;
+}
+
+void offerAlpn(BareTlsClient &client, const std::vector<std::string> &names)
+{
+  const auto wire = alpnWire(names);
+  REQUIRE(::SSL_CTX_set_alpn_protos(client.ctx.get(), wire.data(),
+                                    static_cast<unsigned int>(wire.size())) == 0);
+}
+
+std::string selectedAlpn(const BareTlsClient &client)
+{
+  const unsigned char *name = nullptr;
+  unsigned int length = 0;
+  ::SSL_get0_alpn_selected(client.ssl.get(), &name, &length);
+  return std::string(reinterpret_cast<const char *>(name), length);
+}
+} // namespace
+
+TEST_CASE("T15 ALPN: the server selects by its own order", "[tls][reload][alpn]")
+{
+  TestPki pki;
+  const auto server = pki.leaf("iora-server", {"DNS:iora-server"});
+  TransportConfig cfg = makeMtlsServerConfig(*server, "", /*verifyPeer=*/false);
+  cfg.serverTls.alpn = "h2;http/1.1";
+  MtlsServer srv(cfg);
+  const int version = GENERATE(TLS1_2_VERSION, TLS1_3_VERSION);
+  CAPTURE(version);
+  BareTlsClient client(version, nullptr);
+
+  SECTION("an unknown name before a known one")
+  {
+    offerAlpn(client, {"unknown", "http/1.1"});
+    REQUIRE(client.connect(srv.port) == 1);
+    CHECK(selectedAlpn(client) == "http/1.1");
+  }
+  SECTION("two known names in the other order")
+  {
+    offerAlpn(client, {"http/1.1", "h2"});
+    REQUIRE(client.connect(srv.port) == 1);
+    CHECK(selectedAlpn(client) == "h2");
+  }
+  SECTION("no common name")
+  {
+    offerAlpn(client, {"unknown"});
+    ::ERR_clear_error();
+    REQUIRE(client.connect(srv.port) != 1);
+    CHECK(ERR_GET_REASON(::ERR_peek_error()) == SSL_R_TLSV1_ALERT_NO_APPLICATION_PROTOCOL);
+  }
+  SECTION("a client without ALPN")
+  {
+    REQUIRE(client.connect(srv.port) == 1);
+    CHECK(selectedAlpn(client).empty());
+  }
+  client.closeClean();
 }
