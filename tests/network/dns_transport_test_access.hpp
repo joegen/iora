@@ -17,7 +17,8 @@
 /// read by the cleanup thread). The handler-driving helpers (feedUdp/feedTcp/close) invoke the
 /// private handlers on the caller's thread and must not race a REAL transport I/O thread — see
 /// their note; they carry no assert because setRunning() sets the lifecycle flag WITHOUT starting
-/// a real I/O thread (the callback-under-lock probes depend on that).
+/// a real I/O thread (the callback-under-lock probes depend on that). connected() is the
+/// exception, see its comment.
 
 #pragma once
 
@@ -267,6 +268,103 @@ struct DnsTransportTestAccess
     }
   }
 
+  // ---- query id: choose and register (tracker 2026-10-23-3) ----
+  /// Register a new query through the production registerPendingIfRunning(). Returns the
+  /// registered object (compare it with entryOf()), or nullptr when it was refused.
+  static const void *registerReal(T &t, std::uint16_t id, const std::string &server,
+                                  std::uint16_t port, T::QueryCallback &cb)
+  {
+    auto q = std::make_shared<T::PendingQuery>(id, std::chrono::milliseconds(5000), server, port,
+                                               std::vector<std::uint8_t>{});
+    const auto result = t.registerPendingIfRunning(T::QueryKey(id, server, port), q, cb);
+    return result == T::RegisterResult::Registered ? q.get() : nullptr;
+  }
+  /// The object registered under an id, or nullptr.
+  static const void *entryOf(T &t, std::uint16_t id, const std::string &server, std::uint16_t port)
+  {
+    std::lock_guard<std::mutex> l(t._queriesMutex);
+    auto it = t._pendingQueries.find(T::QueryKey(id, server, port));
+    return it == t._pendingQueries.end() ? nullptr : it->second.get();
+  }
+  static bool entryHasCallback(T &t, std::uint16_t id, const std::string &server,
+                               std::uint16_t port)
+  {
+    std::lock_guard<std::mutex> l(t._queriesMutex);
+    auto it = t._pendingQueries.find(T::QueryKey(id, server, port));
+    return it != t._pendingQueries.end() && static_cast<bool>(it->second->callback);
+  }
+  /// True iff the production createAndRegister() registered a query.
+  static bool createAndRegister(T &t, const DnsQuestion &question, const std::string &server,
+                                std::uint16_t port, T::QueryCallback &callback)
+  {
+    return t.createAndRegister({question}, *t.loadConfig(), server, port, callback) != nullptr;
+  }
+  static std::size_t pendingCount(T &t)
+  {
+    std::lock_guard<std::mutex> l(t._queriesMutex);
+    return t._pendingQueries.size();
+  }
+  /// Take every id 1..65535 of server:port except [firstFree, firstFree + freeCount). Without
+  /// them, all ids are taken. The entries have a timeout of one hour, so the cleanup sweep does not
+  /// remove them during a test.
+  static void fillIds(T &t, const std::string &server, std::uint16_t port,
+                      std::uint32_t firstFree = 0, std::uint32_t freeCount = 0)
+  {
+    std::lock_guard<std::mutex> l(t._queriesMutex);
+    for (std::uint32_t id = 1; id <= 65535; ++id)
+    {
+      if (id >= firstFree && id < firstFree + freeCount)
+      {
+        continue;
+      }
+      const auto qid = static_cast<std::uint16_t>(id);
+      t._pendingQueries.emplace(
+        T::QueryKey(qid, server, port),
+        std::make_shared<T::PendingQuery>(qid, std::chrono::hours(1), server, port,
+                                          std::vector<std::uint8_t>{}));
+    }
+  }
+  /// Run \p ask on its own thread and let the transport leave Running after the first state check
+  /// of \p ask and before its registration. The lock holds the registration back. _serverIndex
+  /// rises after the first check, so \p ask must call query() or queryAsync() without a server.
+  /// Returns false when \p ask did not pass the first check within 5 s.
+  static bool stopBeforeRegister(T &t, const std::function<void()> &ask)
+  {
+    const auto before = t._serverIndex.load();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool passed = false;
+    std::thread worker;
+    {
+      std::lock_guard<std::mutex> l(t._queriesMutex);
+      worker = std::thread(ask);
+      while (!passed && std::chrono::steady_clock::now() < deadline)
+      {
+        std::this_thread::yield();
+        passed = t._serverIndex.load() != before;
+      }
+      setRunning(t, false);
+    }
+    worker.join();
+    return passed;
+  }
+  /// Put a query into the connect buffer of a session. \p registered false: the query is already
+  /// over (its caller timed out) and is no longer in the table.
+  static void bufferOnConnect(T &t, bool isTcp, SessionId sid, std::uint16_t id,
+                              const std::string &server, std::uint16_t port,
+                              std::vector<std::uint8_t> data, T::QueryCallback cb, bool registered)
+  {
+    auto q = std::make_shared<T::PendingQuery>(id, std::chrono::milliseconds(5000), server, port,
+                                               std::move(data));
+    q->callback = std::move(cb);
+    if (registered)
+    {
+      std::lock_guard<std::mutex> l(t._queriesMutex);
+      t._pendingQueries.emplace(T::QueryKey(id, server, port), q);
+    }
+    std::lock_guard<std::mutex> l(t._sessionsMutex);
+    t._pendingOnConnect[std::make_pair(isTcp, sid)].push_back(q);
+  }
+
   // ---- L-3 reconnect (tracker 2026-09-11-7) ----
   /// Invoke reconnectStaleSession for a registered query (drives the L-3 path without a
   /// real send()==false). The evict+connect() branch requires a STARTED transport; the
@@ -355,6 +453,7 @@ struct DnsTransportTestAccess
   // running them against a live I/O thread would race the same guarded maps. There is no
   // isRunning() assert: setRunning(true) sets the flag WITHOUT a real I/O thread, which the
   // callback-under-lock probes rely on, so the flag is not a reliable proxy for "has an I/O thread".
+  // Exception: connected().
   static void feedUdp(T &t, SessionId sid, const std::vector<std::uint8_t> &bytes)
   {
     t.handleUdpData(sid, iora::core::BufferView(bytes.data(), bytes.size()),
@@ -368,6 +467,12 @@ struct DnsTransportTestAccess
   static void close(T &t, SessionId sid, bool isTcp)
   {
     t.handleClose(sid, TransportErrorInfo{}, isTcp);
+  }
+  /// Exception to the note above: also allowed on a STARTED transport, for a session that is
+  /// already connected. handleConnect locks every shared map itself and sends outside the locks.
+  static void connected(T &t, SessionId sid, bool isTcp)
+  {
+    t.handleConnect(sid, TransportAddress{}, isTcp);
   }
   static void callCleanup(T &t) { t.cleanupExpiredQueries(); }
   static void callCompleteResult(T &t, std::uint16_t id, const std::string &server,

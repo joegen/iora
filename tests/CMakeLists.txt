@@ -80,6 +80,7 @@ set(NETWORK_TESTS
     network/iora_test_dns_transport_lifecycle_restructure
     network/iora_test_dns_transport_close_robustness
     network/iora_test_dns_transport_retry
+    network/iora_test_dns_transport_query_id
     network/iora_test_dns_failover
     network/iora_test_dns_deadline
     network/iora_test_http
@@ -375,6 +376,12 @@ endforeach()
 # stalling the whole run (tracker 2026-09-24-31; project lesson "bounded background gates").
 if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_dns_transport_retry)
     set_tests_properties(network::iora_test_dns_transport_retry PROPERTIES TIMEOUT 60)
+endif()
+
+# The query-id race row runs 200 rounds against a full id table; an endless choose/register loop
+# must fail this test and not stall the run (tracker 2026-10-23-3).
+if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_dns_transport_query_id)
+    set_tests_properties(network::iora_test_dns_transport_query_id PROPERTIES TIMEOUT 120)
 endif()
 
 # task-1.4 carrier-agnostic invariant probe (registered by task-2.1): a
@@ -743,6 +750,10 @@ set(IORA_SANITIZED_TEST_TARGETS
     # fallback run concurrently -- the exactly-once claim / no-double-send property is a
     # cross-thread invariant only TSan can prove clean.
     iora_test_dns_transport_retry
+
+    # DnsTransport query id (tracker 2026-10-23-3): threads choose an id and register it in two
+    # lock holds; the insert must decide, and a refused query keeps its callback with the caller.
+    iora_test_dns_transport_query_id
 
     # DnsResolver next-server failover (tracker 2026-09-25-8): the async failover helper's
     # fire-XOR-re-issue + never-propagate exactly-once contract, concurrent failovers on

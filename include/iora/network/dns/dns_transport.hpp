@@ -295,7 +295,8 @@ private:
     const std::vector<std::uint8_t> queryData;
 
     // Mutable, single-writer fields (set once by the creating thread before
-    // registration; not modified afterward).
+    // registration; not modified afterward). callback is set in the same _queriesMutex hold as
+    // the insert (see registerPendingIfRunning).
     std::promise<DnsResult> promise;
     QueryCallback callback;
     DnsTransportMode transportMode;
@@ -424,12 +425,31 @@ private:
   ///        iff this call performed the erase.
   bool takePendingIfSame(const QueryKey &key, const std::shared_ptr<PendingQuery> &query);
 
+  /// \brief Result of registerPendingIfRunning().
+  enum class RegisterResult
+  {
+    Registered, ///< The query is in _pendingQueries and owns the callback.
+    Stopped,    ///< The transport is not Running. Nothing was inserted.
+    IdInUse     ///< Another query holds the key. Nothing was inserted.
+  };
+
   /// \brief Registration gate (NEW-6): insert \p query into _pendingQueries iff the
-  /// transport is still Running, atomically under _queriesMutex. Returns false (no insert)
-  /// when a concurrent stop() has left Running, so the caller fails the query fast. The
-  /// _queriesMutex release/acquire carries stop()'s step-1 Stopping store, so a registration
+  /// transport is still Running and the key is free, atomically under _queriesMutex. A
+  /// registered query is never overwritten. \p callback goes to the query only together with
+  /// the insert; in every other case, also after an exception, it is still with the caller.
+  /// The _queriesMutex release/acquire carries stop()'s step-1 Stopping store, so a registration
   /// serialized after the drain observes non-Running and is refused — never orphaned.
-  bool registerPendingIfRunning(const QueryKey &key, const std::shared_ptr<PendingQuery> &query);
+  RegisterResult registerPendingIfRunning(const QueryKey &key,
+                                          const std::shared_ptr<PendingQuery> &query,
+                                          QueryCallback &callback);
+
+  /// \brief Build a query for \p questions and register it under an id that no other query to
+  /// this server:port holds. Returns nullptr when the transport is no longer Running;
+  /// \p callback is then still with the caller.
+  /// \throws DnsNetworkException when all ids of this server:port are in use
+  std::shared_ptr<PendingQuery> createAndRegister(const std::vector<DnsQuestion> &questions,
+                                                  const DnsConfig &cfg, const std::string &server,
+                                                  std::uint16_t port, QueryCallback &callback);
 
   /// \brief Atomically claim and cancel a query's active retry timer, if any
   void cancelActiveTimer(const std::shared_ptr<PendingQuery> &query);
@@ -505,10 +525,11 @@ private:
   ///        cannot tear (INV-2 — tracker 2026-09-30-4 F-13).
   std::chrono::milliseconds calculateMaxSyncWaitTime(const DnsConfig &cfg) const;
 
-  /// \brief Generate unique query ID for server:port combination
+  /// \brief Choose a query ID that no pending query to server:port holds at this moment
   /// \param server Target server
   /// \param port Target port
-  /// \return Unique query ID that doesn't conflict with pending queries to same server
+  /// \return A candidate only: another thread can take it before it is registered, so
+  ///         registerPendingIfRunning() decides
   std::uint16_t generateUniqueQueryId(const std::string &server, std::uint16_t port);
 
   /// \brief Get transport for mode
@@ -1111,20 +1132,12 @@ inline DnsResult DnsTransport::queryMultiple(const std::vector<DnsQuestion> &que
   std::string targetServer = targetDnsServer.address;
   std::uint16_t targetPort = targetDnsServer.port;
 
-  // Generate unique query ID for this server:port combination
-  std::uint16_t queryId = generateUniqueQueryId(targetServer, targetPort);
-  auto queryData = prepareQuery(questions, queryId);
-
-  // Create pending query with immutable fields (thread-safe constructor)
-  auto query = std::make_shared<PendingQuery>(queryId, cfg->timeout, targetServer, targetPort,
-                                              std::move(queryData));
-  query->transportMode = cfg->transportMode;
-
-  // Register pending query via the NEW-6 registration gate (closes -7's orphan-on-stop):
+  // Register the query via the NEW-6 registration gate (closes -7's orphan-on-stop):
   // a query racing stop()'s drain either registers (and is drained/failed) or is refused
   // here — never orphaned past the drain.
-  QueryKey key(queryId, targetServer, targetPort);
-  if (!registerPendingIfRunning(key, query))
+  QueryCallback noCallback;
+  auto query = createAndRegister(questions, *cfg, targetServer, targetPort, noCallback);
+  if (!query)
   {
     throw DnsTransportException("Transport stopped");
   }
@@ -1178,7 +1191,7 @@ inline DnsResult DnsTransport::queryMultiple(const std::vector<DnsQuestion> &que
     // idiom; leaving the timer armed would fire a dead callback later). Identity-checked erase
     // (T2R-1): erase ONLY this instance, never a new query that reused the freed 16-bit id at the
     // same server:port between this query's completion and here.
-    takePendingIfSame(key, query);
+    takePendingIfSame(QueryKey(query->queryId, targetServer, targetPort), query);
     cancelActiveTimer(query);
     throw;
   }
@@ -1215,23 +1228,13 @@ inline void DnsTransport::queryAsync(const DnsQuestion &question, QueryCallback 
   std::string targetServer = targetDnsServer.address;
   std::uint16_t targetPort = targetDnsServer.port;
 
-  // Generate unique query ID for this server:port combination
-  std::uint16_t queryId = generateUniqueQueryId(targetServer, targetPort);
-  auto queryData = prepareQuery({question}, queryId);
-
-  // Create pending query with immutable fields (thread-safe constructor)
-  auto query = std::make_shared<PendingQuery>(queryId, cfg->timeout, targetServer, targetPort,
-                                              std::move(queryData));
-  query->transportMode = cfg->transportMode;
-  query->callback = std::move(callback);
-
-  // Register pending query via the NEW-6 registration gate (see queryMultiple). On refusal
-  // fire the callback OUTSIDE _queriesMutex (copy-then-invoke / HR-3).
-  QueryKey key(queryId, targetServer, targetPort);
-  if (!registerPendingIfRunning(key, query))
+  // Register the query via the NEW-6 registration gate (see queryMultiple). On refusal the
+  // callback is still here; fire it OUTSIDE _queriesMutex (copy-then-invoke / HR-3).
+  auto query = createAndRegister({question}, *cfg, targetServer, targetPort, callback);
+  if (!query)
   {
     auto error = std::make_exception_ptr(DnsTransportException("Transport stopped"));
-    failOne(query, error);
+    failCallback(callback, error);
     return;
   }
 
@@ -2011,12 +2014,13 @@ inline void DnsTransport::handleConnect(SessionId sessionId, const TransportAddr
 
   for (auto &query : toSend)
   {
-    // Skip a query that already completed/timed-out while buffered (L-1): sending it
-    // would be a wasted DNS query (its late response is dropped as "unknown query").
+    // Skip a query that already completed/timed-out while buffered (L-1). The entry must be
+    // this query and not a newer one with the same id: the answer to the old question would
+    // complete the newer query.
     {
       std::lock_guard<std::mutex> qlock(_queriesMutex);
-      if (_pendingQueries.find(QueryKey(query->queryId, query->server, query->port)) ==
-          _pendingQueries.end())
+      auto it = _pendingQueries.find(QueryKey(query->queryId, query->server, query->port));
+      if (it == _pendingQueries.end() || it->second != query)
       {
         continue;
       }
@@ -2308,9 +2312,9 @@ DnsTransport::asyncAttemptBudget(const DnsConfig &cfg) const
   // TC=1 -> TCP fallback leg (sip-voip HIGH-2), ONLY in Both mode — TCP-only mode issues TCP from the
   // start with its own per-query timer (already counted) and never does a UDP->TCP fallback, so it
   // needs no extra (cpp17 round-3 L-1). In Both mode a truncated UDP answer triggers sendTcpQuery,
-  // which ARMS A FRESH query->timeout timer (scheduleQueryTimeout, dns_transport.hpp:2732) from the
-  // moment TC=1 arrives (t_TC); the orphan sweep only reaps once that fresh timer has fired (it
-  // clears activeTimerId) AND now-startTime>timeout (:2845). A SLOW server can return TC=1 as late as
+  // which ARMS A FRESH query->timeout timer (scheduleQueryTimeout) from the moment TC=1 arrives
+  // (t_TC); the orphan sweep only reaps once that fresh timer has fired (it clears activeTimerId)
+  // AND now-startTime>timeout (cleanupExpiredQueries). A SLOW server can return TC=1 as late as
   // ~the last UDP attempt's timeout, so t_TC can be ~the whole UDP budget, and the reap lands at
   // t_TC + timeout + <= _cleanupInterval. So the leg adds timeout + _cleanupInterval beyond the UDP
   // budget (NOT just _cleanupInterval — the fresh TCP timer's `timeout` is NOT already counted; that
@@ -2348,7 +2352,7 @@ inline std::uint16_t DnsTransport::generateUniqueQueryId(const std::string &serv
         QueryKey testKey(queryId, server, port);
         if (_pendingQueries.find(testKey) == _pendingQueries.end())
         {
-          return queryId; // Found unique ID
+          return queryId; // Free at this moment
         }
       }
     }
@@ -2358,21 +2362,25 @@ inline std::uint16_t DnsTransport::generateUniqueQueryId(const std::string &serv
   iora::core::Logger::warning(
     "DNS query ID collision after 1000 random attempts, falling back to sequential search");
 
+  std::uint16_t freeId = 0; // 0 is never a query ID
   {
     std::lock_guard<std::mutex> lock(_queriesMutex);
 
     // Sequential search through the entire 16-bit space
-    for (std::uint32_t id = 1; id <= 65535; ++id)
+    for (std::uint32_t id = 1; id <= 65535 && freeId == 0; ++id)
     {
-      std::uint16_t queryId = static_cast<std::uint16_t>(id);
-      QueryKey testKey(queryId, server, port);
-      if (_pendingQueries.find(testKey) == _pendingQueries.end())
+      const auto candidate = static_cast<std::uint16_t>(id);
+      if (_pendingQueries.find(QueryKey(candidate, server, port)) == _pendingQueries.end())
       {
-        iora::core::Logger::debug("Found free query ID " + std::to_string(queryId) +
-                                  " via sequential search");
-        return queryId;
+        freeId = candidate;
       }
     }
+  }
+  if (freeId != 0)
+  {
+    iora::core::Logger::debug("Found free query ID " + std::to_string(freeId) +
+                              " via sequential search");
+    return freeId;
   }
 
   // This should never happen unless we have 65535 concurrent queries to the same server:port.
@@ -2427,16 +2435,47 @@ inline bool DnsTransport::takePendingIfSame(const QueryKey &key,
   return true;
 }
 
-inline bool DnsTransport::registerPendingIfRunning(const QueryKey &key,
-                                                   const std::shared_ptr<PendingQuery> &query)
+inline DnsTransport::RegisterResult
+DnsTransport::registerPendingIfRunning(const QueryKey &key,
+                                       const std::shared_ptr<PendingQuery> &query,
+                                       QueryCallback &callback)
 {
   std::lock_guard<std::mutex> lock(_queriesMutex);
   if (_state.load(std::memory_order_acquire) != Lifecycle::Running)
   {
-    return false;
+    return RegisterResult::Stopped;
   }
-  _pendingQueries[key] = query;
-  return true;
+  if (!_pendingQueries.try_emplace(key, query).second)
+  {
+    return RegisterResult::IdInUse;
+  }
+  query->callback.swap(callback);
+  return RegisterResult::Registered;
+}
+
+inline std::shared_ptr<DnsTransport::PendingQuery>
+DnsTransport::createAndRegister(const std::vector<DnsQuestion> &questions, const DnsConfig &cfg,
+                                const std::string &server, std::uint16_t port,
+                                QueryCallback &callback)
+{
+  // Each IdInUse means that another query was registered, so the loop makes progress. It ends with
+  // an exception when no id is left.
+  while (true)
+  {
+    const std::uint16_t queryId = generateUniqueQueryId(server, port);
+    auto query = std::make_shared<PendingQuery>(queryId, cfg.timeout, server, port,
+                                                prepareQuery(questions, queryId));
+    query->transportMode = cfg.transportMode;
+    switch (registerPendingIfRunning(QueryKey(queryId, server, port), query, callback))
+    {
+    case RegisterResult::Registered:
+      return query;
+    case RegisterResult::Stopped:
+      return nullptr;
+    case RegisterResult::IdInUse:
+      break;
+    }
+  }
 }
 
 inline void DnsTransport::cancelActiveTimer(const std::shared_ptr<PendingQuery> &query)

@@ -1273,9 +1273,10 @@ private:
           chain->snapshot->servers[(chain->startIndex + chain->attempts) % n];
         ++chain->attempts;
         issued = std::make_shared<std::atomic<int>>(HANDOFF_PENDING);
-        // The transport mints a fresh unique query id per issue (generateUniqueQueryId), so each
-        // re-issue is a distinct in-flight query the transport dedups exactly-once. Pass the
-        // explicit server+port so failover actually targets a DIFFERENT server.
+        // The transport registers each issue under an id that no other pending query to that
+        // server holds (createAndRegister), so each re-issue is a distinct in-flight query the
+        // transport dedups exactly-once. Pass the explicit server+port so failover actually
+        // targets a DIFFERENT server.
         _transport->queryAsync(
           question,
           [self, chain, question, wrappedCallback, issued](const DnsResult &result,
