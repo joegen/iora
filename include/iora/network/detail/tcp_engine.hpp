@@ -2334,7 +2334,7 @@ private:
       if (lst->tls == TlsMode::Server && _config.serverTls.enabled && _sslSrv)
       {
         s->tlsMode = TlsMode::Server;
-        s->ssl = ::SSL_new(_sslSrv);
+        s->ssl = ::SSL_new(_sslSrv.get());
         if (!s->ssl)
         {
           err(TransportError::TLSHandshake, "SSL_new(server) failed");
@@ -2800,7 +2800,7 @@ private:
         err(TransportError::TLSHandshake, why);
       };
 
-      s->ssl = ::SSL_new(_sslCli);
+      s->ssl = ::SSL_new(_sslCli.get());
       if (!s->ssl)
       {
         // A connectSync parked on this sid must still get a terminal (the session
@@ -4112,6 +4112,12 @@ private:
 
   // ===== TLS ctx =====
 
+  struct SslCtxDeleter
+  {
+    void operator()(::SSL_CTX *ctx) const { ::SSL_CTX_free(ctx); }
+  };
+  using SslCtxPtr = std::unique_ptr<::SSL_CTX, SslCtxDeleter>;
+
   static void buildAlpnWire(const std::string &list, std::vector<unsigned char> &out)
   {
     out.clear();
@@ -4143,300 +4149,293 @@ private:
     ::SSL_CTX_set_min_proto_version(ctx, minVer);
   }
 
+  bool usesServerTls() const
+  {
+    return _config.serverTls.enabled && _config.serverTls.defaultMode == TlsMode::Server;
+  }
+
+  bool usesClientTls() const
+  {
+    return _config.clientTls.enabled && _config.clientTls.defaultMode == TlsMode::Client;
+  }
+
+  /// \brief Build a context from serverTls and its files. Writes no member.
+  /// \return empty, with the reason in \p problem, when a setting or a file is not usable.
+  /// The end date of the certificate is not checked here (see certHasEnded()).
+  SslCtxPtr buildServerCtx(std::string &problem)
+  {
+    SslCtxPtr ctx(::SSL_CTX_new(TLS_server_method()));
+    if (!ctx)
+    {
+      problem = "SSL_CTX_new(server) failed";
+      return nullptr;
+    }
+    if (!_config.serverTls.ciphers.empty())
+    {
+      ::SSL_CTX_set_cipher_list(ctx.get(), _config.serverTls.ciphers.c_str());
+    }
+    if (!_config.serverTls.certFile.empty() && !_config.serverTls.keyFile.empty())
+    {
+      // Validate files exist before attempting to load (clearer error messages)
+      if (::access(_config.serverTls.certFile.c_str(), R_OK) != 0)
+      {
+        problem = "Server cert file not readable: " + _config.serverTls.certFile;
+        return nullptr;
+      }
+      if (::access(_config.serverTls.keyFile.c_str(), R_OK) != 0)
+      {
+        problem = "Server key file not readable: " + _config.serverTls.keyFile;
+        return nullptr;
+      }
+      // Load the full chain (leaf + any intermediates in the PEM), not just the
+      // leaf: SSL_CTX_use_certificate_file reads only the first cert, so a peer
+      // trusting only the root CA cannot build a path and rejects the handshake
+      // (e.g. MS Teams Direct Routing requires the full chain). The chain variant
+      // is PEM-only and is equivalent to the leaf-only load for a single-cert file.
+      if (::SSL_CTX_use_certificate_chain_file(ctx.get(), _config.serverTls.certFile.c_str()) != 1 ||
+          ::SSL_CTX_use_PrivateKey_file(ctx.get(), _config.serverTls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
+      {
+        problem = "load server cert/key failed";
+        return nullptr;
+      }
+      // Fail fast on a server cert/key MISMATCH (each file loaded but the
+      // private key does not match the leaf certificate). The client context
+      // already does this; without it a mismatch would bind a listener that
+      // fails every handshake instead of failing at startup.
+      if (::SSL_CTX_check_private_key(ctx.get()) != 1)
+      {
+        problem = "server cert/key mismatch";
+        return nullptr;
+      }
+    }
+    if (_config.serverTls.verifyPeer)
+    {
+      ::SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+      static constexpr char SERVER_SID_CTX[] = "iora-tcp-srv";
+      static_assert(sizeof(SERVER_SID_CTX) - 1 <= SSL_MAX_SID_CTX_LENGTH,
+                    "server session id context exceeds SSL_MAX_SID_CTX_LENGTH");
+      if (::SSL_CTX_set_session_id_context(ctx.get(),
+            reinterpret_cast<const unsigned char *>(SERVER_SID_CTX),
+            sizeof(SERVER_SID_CTX) - 1) != 1)
+      {
+        problem = "server session id context failed";
+        return nullptr;
+      }
+      if (!_config.serverTls.caFile.empty() || !_config.serverTls.caPath.empty())
+      {
+        if (::SSL_CTX_load_verify_locations(ctx.get(),
+              _config.serverTls.caFile.empty() ? nullptr : _config.serverTls.caFile.c_str(),
+              _config.serverTls.caPath.empty() ? nullptr : _config.serverTls.caPath.c_str()) != 1)
+        {
+          problem = "server load CA failed";
+          return nullptr;
+        }
+      }
+      else
+      {
+        // Server-side client-cert verification (mTLS) with no explicit trust
+        // anchor would silently fall back to the system root store, accepting
+        // any publicly-rooted client cert. Fail fast — this is a
+        // misconfiguration. (Client-side verification against system roots is
+        // legitimate and is left unchanged below.)
+        problem = "server verifyPeer set with no CA file/path";
+        return nullptr;
+      }
+    }
+    if (_config.serverTls.verifyDepth > 0)
+    {
+      ::SSL_CTX_set_verify_depth(ctx.get(), _config.serverTls.verifyDepth);
+    }
+    if (!_config.serverTls.verifyPeerNames.empty())
+    {
+      const auto &names = _config.serverTls.verifyPeerNames;
+      if (!_config.serverTls.verifyPeer)
+      {
+        problem = "serverTls.verifyPeerNames set without verifyPeer";
+        return nullptr;
+      }
+      X509_VERIFY_PARAM *param = ::SSL_CTX_get0_param(ctx.get());
+      for (std::size_t i = 0; i < names.size(); ++i)
+      {
+        const std::string &name = names[i];
+        const char *flaw = nullptr;
+        if (name.empty())
+        {
+          flaw = " is empty";
+        }
+        else if (name.front() == '.')
+        {
+          flaw = " starts with '.'";
+        }
+        else if (name.find('*') != std::string::npos)
+        {
+          flaw = " contains '*'";
+        }
+        else if (::X509_VERIFY_PARAM_add1_host(param, name.data(), name.size()) != 1)
+        {
+          flaw = ": cannot add name";
+        }
+        if (flaw != nullptr)
+        {
+          problem = "serverTls.verifyPeerNames[" + std::to_string(i) + "]" + flaw;
+          return nullptr;
+        }
+      }
+      ::X509_VERIFY_PARAM_set_hostflags(param, _config.serverTls.verifyPeerNameFlags);
+    }
+    applyTls12Floor(ctx.get(), _config.serverTls.minVersion);
+    if (!_config.serverTls.alpn.empty())
+    {
+      (void)::SSL_CTX_set_alpn_select_cb(
+        ctx.get(),
+        [](SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
+           unsigned int inlen, void *arg) -> int
+        {
+          const auto &own = *static_cast<const std::vector<unsigned char> *>(arg);
+          if (own.empty())
+          {
+            return SSL_TLSEXT_ERR_NOACK;
+          }
+          // Our list first: its order decides (RFC 7301 section 3.2).
+          unsigned char *selected = nullptr;
+          if (::SSL_select_next_proto(&selected, outlen, own.data(),
+                                      static_cast<unsigned int>(own.size()), in,
+                                      inlen) != OPENSSL_NPN_NEGOTIATED)
+          {
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+          }
+          *out = selected;
+          return SSL_TLSEXT_ERR_OK;
+        },
+        &_alpnPref);
+    }
+    return ctx;
+  }
+
+  /// \brief The same for clientTls.
+  SslCtxPtr buildClientCtx(std::string &problem)
+  {
+    SslCtxPtr ctx(::SSL_CTX_new(TLS_client_method()));
+    if (!ctx)
+    {
+      problem = "SSL_CTX_new(client) failed";
+      return nullptr;
+    }
+    if (!_config.clientTls.ciphers.empty())
+    {
+      ::SSL_CTX_set_cipher_list(ctx.get(), _config.clientTls.ciphers.c_str());
+    }
+    // Load client certificate and key for mutual TLS
+    if (!_config.clientTls.certFile.empty())
+    {
+      // Validate file exists before attempting to load (clearer error messages)
+      if (::access(_config.clientTls.certFile.c_str(), R_OK) != 0)
+      {
+        problem = "Client cert file not readable: " + _config.clientTls.certFile;
+        return nullptr;
+      }
+      // Load the full chain (leaf + intermediates) — see the server-ctx note
+      // above. Required for mutual TLS to a peer that trusts only the root
+      // (e.g. MS Teams).
+      if (::SSL_CTX_use_certificate_chain_file(ctx.get(), _config.clientTls.certFile.c_str()) != 1)
+      {
+        problem = "client load cert failed";
+        return nullptr;
+      }
+    }
+    if (!_config.clientTls.keyFile.empty())
+    {
+      // Validate file exists before attempting to load (clearer error messages)
+      if (::access(_config.clientTls.keyFile.c_str(), R_OK) != 0)
+      {
+        problem = "Client key file not readable: " + _config.clientTls.keyFile;
+        return nullptr;
+      }
+      if (::SSL_CTX_use_PrivateKey_file(ctx.get(), _config.clientTls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
+      {
+        problem = "client load key failed";
+        return nullptr;
+      }
+      if (::SSL_CTX_check_private_key(ctx.get()) != 1)
+      {
+        problem = "client cert/key mismatch";
+        return nullptr;
+      }
+    }
+    if (_config.clientTls.verifyPeer)
+    {
+      ::SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+      if (!_config.clientTls.caFile.empty() || !_config.clientTls.caPath.empty())
+      {
+        if (::SSL_CTX_load_verify_locations(ctx.get(),
+              _config.clientTls.caFile.empty() ? nullptr : _config.clientTls.caFile.c_str(),
+              _config.clientTls.caPath.empty() ? nullptr : _config.clientTls.caPath.c_str()) != 1)
+        {
+          problem = "client load CA failed";
+          return nullptr;
+        }
+      }
+      else
+      {
+        ::SSL_CTX_set_default_verify_paths(ctx.get());
+      }
+    }
+    if (_config.clientTls.verifyDepth > 0)
+    {
+      ::SSL_CTX_set_verify_depth(ctx.get(), _config.clientTls.verifyDepth);
+    }
+    applyTls12Floor(ctx.get(), _config.clientTls.minVersion);
+    if (!_config.clientTls.alpn.empty())
+    {
+      std::vector<unsigned char> wire;
+      buildAlpnWire(_config.clientTls.alpn, wire);
+      (void)::SSL_CTX_set_alpn_protos(ctx.get(), wire.data(), (unsigned int)wire.size());
+    }
+    return ctx;
+  }
+
+  /// \brief True when the certificate of \p ctx has ended, or has an end date that cannot be
+  /// parsed. X509_cmp_time(t, nullptr) compares t with the current time and returns 0 on a
+  /// parse error. False without a certificate.
+  static bool certHasEnded(const ::SSL_CTX *ctx)
+  {
+    const X509 *cert = ::SSL_CTX_get0_certificate(ctx);
+    return cert != nullptr && ::X509_cmp_time(::X509_get0_notAfter(cert), nullptr) <= 0;
+  }
+
   bool initTls()
   {
-    // Server
-    if (_config.serverTls.enabled && _config.serverTls.defaultMode == TlsMode::Server)
+    std::string problem;
+    if (usesServerTls())
     {
-      _sslSrv = ::SSL_CTX_new(TLS_server_method());
-      if (!_sslSrv)
+      buildAlpnWire(_config.serverTls.alpn, _alpnPref);
+      _sslSrv = buildServerCtx(problem);
+      // Fail fast on an EXPIRED server certificate (validity is otherwise
+      // load-time-invisible: it would only surface at the first handshake).
+      // Not-yet-valid / notBefore is handled separately (tracker 2026-06-29-4),
+      // to avoid a boot clock-skew foot-gun.
+      if (_sslSrv && certHasEnded(_sslSrv.get()))
       {
-        setLastFatal(IoResult::failure(TransportError::Config, "SSL_CTX_new(server) failed"));
-        err(TransportError::Config, "SSL_CTX_new(server)");
-        return false;
-      }
-      if (!_config.serverTls.ciphers.empty())
-      {
-        ::SSL_CTX_set_cipher_list(_sslSrv, _config.serverTls.ciphers.c_str());
-      }
-      if (!_config.serverTls.certFile.empty() && !_config.serverTls.keyFile.empty())
-      {
-        // Validate files exist before attempting to load (clearer error messages)
-        if (::access(_config.serverTls.certFile.c_str(), R_OK) != 0)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config,
-            "Server cert file not readable: " + _config.serverTls.certFile));
-          err(TransportError::Config, "server cert not readable: " + _config.serverTls.certFile);
-          return false;
-        }
-        if (::access(_config.serverTls.keyFile.c_str(), R_OK) != 0)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config,
-            "Server key file not readable: " + _config.serverTls.keyFile));
-          err(TransportError::Config, "server key not readable: " + _config.serverTls.keyFile);
-          return false;
-        }
-        // Load the full chain (leaf + any intermediates in the PEM), not just the
-        // leaf: SSL_CTX_use_certificate_file reads only the first cert, so a peer
-        // trusting only the root CA cannot build a path and rejects the handshake
-        // (e.g. MS Teams Direct Routing requires the full chain). The chain variant
-        // is PEM-only and is equivalent to the leaf-only load for a single-cert file.
-        if (::SSL_CTX_use_certificate_chain_file(_sslSrv, _config.serverTls.certFile.c_str()) != 1 ||
-            ::SSL_CTX_use_PrivateKey_file(_sslSrv, _config.serverTls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config, "load server cert/key failed"));
-          err(TransportError::Config, "load server cert/key");
-          return false;
-        }
-        // Fail fast on a server cert/key MISMATCH (each file loaded but the
-        // private key does not match the leaf certificate). The client context
-        // already does this; without it a mismatch would bind a listener that
-        // fails every handshake instead of failing at startup.
-        if (::SSL_CTX_check_private_key(_sslSrv) != 1)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config, "server cert/key mismatch"));
-          err(TransportError::Config, "server cert/key mismatch");
-          return false;
-        }
-        // Fail fast on an EXPIRED server certificate (validity is otherwise
-        // load-time-invisible — it would only surface at the first handshake).
-        // X509_cmp_time(t, nullptr) compares t against the current time and
-        // returns 0 on a parse error, so treat 0 (unparseable) and <0 (notAfter
-        // already in the past) as failure. (Not-yet-valid / notBefore is handled
-        // separately — see tracker 2026-06-29-4 — to avoid a boot clock-skew
-        // foot-gun.)
-        if (X509 *serverCert = ::SSL_CTX_get0_certificate(_sslSrv))
-        {
-          int cmp = ::X509_cmp_time(::X509_get0_notAfter(serverCert), nullptr);
-          if (cmp == 0 || cmp < 0)
-          {
-            setLastFatal(IoResult::failure(TransportError::Config,
-              "server cert expired or has an unparseable notAfter"));
-            err(TransportError::Config, "server cert expired/unparseable notAfter");
-            return false;
-          }
-        }
-      }
-      if (_config.serverTls.verifyPeer)
-      {
-        ::SSL_CTX_set_verify(_sslSrv, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
-        static constexpr char SERVER_SID_CTX[] = "iora-tcp-srv";
-        static_assert(sizeof(SERVER_SID_CTX) - 1 <= SSL_MAX_SID_CTX_LENGTH,
-                      "server session id context exceeds SSL_MAX_SID_CTX_LENGTH");
-        if (::SSL_CTX_set_session_id_context(_sslSrv,
-              reinterpret_cast<const unsigned char *>(SERVER_SID_CTX),
-              sizeof(SERVER_SID_CTX) - 1) != 1)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config,
-            "server session id context failed"));
-          err(TransportError::Config, "server session id context");
-          return false;
-        }
-        if (!_config.serverTls.caFile.empty() || !_config.serverTls.caPath.empty())
-        {
-          if (::SSL_CTX_load_verify_locations(_sslSrv,
-                _config.serverTls.caFile.empty() ? nullptr : _config.serverTls.caFile.c_str(),
-                _config.serverTls.caPath.empty() ? nullptr : _config.serverTls.caPath.c_str()) != 1)
-          {
-            setLastFatal(IoResult::failure(TransportError::Config, "server load CA failed"));
-            err(TransportError::Config, "server load CA");
-            return false;
-          }
-        }
-        else
-        {
-          // Server-side client-cert verification (mTLS) with no explicit trust
-          // anchor would silently fall back to the system root store, accepting
-          // any publicly-rooted client cert. Fail fast — this is a
-          // misconfiguration. (Client-side verification against system roots is
-          // legitimate and is left unchanged below.)
-          setLastFatal(IoResult::failure(TransportError::Config,
-            "server verifyPeer set with no CA file/path"));
-          err(TransportError::Config, "server verifyPeer with no CA");
-          return false;
-        }
-      }
-      if (_config.serverTls.verifyDepth > 0)
-      {
-        ::SSL_CTX_set_verify_depth(_sslSrv, _config.serverTls.verifyDepth);
-      }
-      if (!_config.serverTls.verifyPeerNames.empty())
-      {
-        const auto &names = _config.serverTls.verifyPeerNames;
-        if (!_config.serverTls.verifyPeer)
-        {
-          const std::string msg = "serverTls.verifyPeerNames set without verifyPeer";
-          setLastFatal(IoResult::failure(TransportError::Config, msg));
-          err(TransportError::Config, msg);
-          return false;
-        }
-        X509_VERIFY_PARAM *param = ::SSL_CTX_get0_param(_sslSrv);
-        for (std::size_t i = 0; i < names.size(); ++i)
-        {
-          const std::string &name = names[i];
-          const char *problem = nullptr;
-          if (name.empty())
-          {
-            problem = " is empty";
-          }
-          else if (name.front() == '.')
-          {
-            problem = " starts with '.'";
-          }
-          else if (name.find('*') != std::string::npos)
-          {
-            problem = " contains '*'";
-          }
-          else if (::X509_VERIFY_PARAM_add1_host(param, name.data(), name.size()) != 1)
-          {
-            problem = ": cannot add name";
-          }
-          if (problem != nullptr)
-          {
-            const std::string msg =
-              "serverTls.verifyPeerNames[" + std::to_string(i) + "]" + problem;
-            setLastFatal(IoResult::failure(TransportError::Config, msg));
-            err(TransportError::Config, msg);
-            return false;
-          }
-        }
-        ::X509_VERIFY_PARAM_set_hostflags(param, _config.serverTls.verifyPeerNameFlags);
-      }
-      applyTls12Floor(_sslSrv, _config.serverTls.minVersion);
-      if (!_config.serverTls.alpn.empty())
-      {
-        _alpnPref.clear();
-        buildAlpnWire(_config.serverTls.alpn, _alpnPref);
-        (void)::SSL_CTX_set_alpn_select_cb(
-          _sslSrv,
-          [](SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
-             unsigned int inlen, void *arg) -> int
-          {
-            const auto &own = *static_cast<const std::vector<unsigned char> *>(arg);
-            if (own.empty())
-            {
-              return SSL_TLSEXT_ERR_NOACK;
-            }
-            // Our list first: its order decides (RFC 7301 section 3.2).
-            unsigned char *selected = nullptr;
-            if (::SSL_select_next_proto(&selected, outlen, own.data(),
-                                        static_cast<unsigned int>(own.size()), in,
-                                        inlen) != OPENSSL_NPN_NEGOTIATED)
-            {
-              return SSL_TLSEXT_ERR_ALERT_FATAL;
-            }
-            *out = selected;
-            return SSL_TLSEXT_ERR_OK;
-          },
-          &_alpnPref);
+        problem = "server cert expired or has an unparseable notAfter";
       }
     }
-
-    // Client
-    if (_config.clientTls.enabled && _config.clientTls.defaultMode == TlsMode::Client)
+    if (problem.empty() && usesClientTls())
     {
-      _sslCli = ::SSL_CTX_new(TLS_client_method());
-      if (!_sslCli)
-      {
-        setLastFatal(IoResult::failure(TransportError::Config, "SSL_CTX_new(client) failed"));
-        err(TransportError::Config, "SSL_CTX_new(client)");
-        return false;
-      }
-      if (!_config.clientTls.ciphers.empty())
-      {
-        ::SSL_CTX_set_cipher_list(_sslCli, _config.clientTls.ciphers.c_str());
-      }
-      // Load client certificate and key for mutual TLS
-      if (!_config.clientTls.certFile.empty())
-      {
-        // Validate file exists before attempting to load (clearer error messages)
-        if (::access(_config.clientTls.certFile.c_str(), R_OK) != 0)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config,
-            "Client cert file not readable: " + _config.clientTls.certFile));
-          err(TransportError::Config, "client cert not readable: " + _config.clientTls.certFile);
-          return false;
-        }
-        // Load the full chain (leaf + intermediates) — see the server-ctx note
-        // above. Required for mutual TLS to a peer that trusts only the root
-        // (e.g. MS Teams).
-        if (::SSL_CTX_use_certificate_chain_file(_sslCli, _config.clientTls.certFile.c_str()) != 1)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config, "client load cert failed"));
-          err(TransportError::Config, "client load cert");
-          return false;
-        }
-      }
-      if (!_config.clientTls.keyFile.empty())
-      {
-        // Validate file exists before attempting to load (clearer error messages)
-        if (::access(_config.clientTls.keyFile.c_str(), R_OK) != 0)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config,
-            "Client key file not readable: " + _config.clientTls.keyFile));
-          err(TransportError::Config, "client key not readable: " + _config.clientTls.keyFile);
-          return false;
-        }
-        if (::SSL_CTX_use_PrivateKey_file(_sslCli, _config.clientTls.keyFile.c_str(), SSL_FILETYPE_PEM) != 1)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config, "client load key failed"));
-          err(TransportError::Config, "client load key");
-          return false;
-        }
-        if (::SSL_CTX_check_private_key(_sslCli) != 1)
-        {
-          setLastFatal(IoResult::failure(TransportError::Config, "client cert/key mismatch"));
-          err(TransportError::Config, "client cert/key mismatch");
-          return false;
-        }
-      }
-      if (_config.clientTls.verifyPeer)
-      {
-        ::SSL_CTX_set_verify(_sslCli, SSL_VERIFY_PEER, nullptr);
-        if (!_config.clientTls.caFile.empty() || !_config.clientTls.caPath.empty())
-        {
-          if (::SSL_CTX_load_verify_locations(_sslCli,
-                _config.clientTls.caFile.empty() ? nullptr : _config.clientTls.caFile.c_str(),
-                _config.clientTls.caPath.empty() ? nullptr : _config.clientTls.caPath.c_str()) != 1)
-          {
-            setLastFatal(IoResult::failure(TransportError::Config, "client load CA failed"));
-            err(TransportError::Config, "client load CA");
-            return false;
-          }
-        }
-        else
-        {
-          ::SSL_CTX_set_default_verify_paths(_sslCli);
-        }
-      }
-      if (_config.clientTls.verifyDepth > 0)
-      {
-        ::SSL_CTX_set_verify_depth(_sslCli, _config.clientTls.verifyDepth);
-      }
-      applyTls12Floor(_sslCli, _config.clientTls.minVersion);
-      if (!_config.clientTls.alpn.empty())
-      {
-        std::vector<unsigned char> wire;
-        buildAlpnWire(_config.clientTls.alpn, wire);
-        (void)::SSL_CTX_set_alpn_protos(_sslCli, wire.data(), (unsigned int)wire.size());
-      }
+      _sslCli = buildClientCtx(problem);
     }
-
+    if (!problem.empty())
+    {
+      setLastFatal(IoResult::failure(TransportError::Config, problem));
+      err(TransportError::Config, problem);
+      return false;
+    }
     return true;
   }
 
   void freeTls()
   {
-    if (_sslSrv)
-    {
-      ::SSL_CTX_free(_sslSrv);
-      _sslSrv = nullptr;
-    }
-    if (_sslCli)
-    {
-      ::SSL_CTX_free(_sslCli);
-      _sslCli = nullptr;
-    }
+    _sslSrv.reset();
+    _sslCli.reset();
   }
 
   struct AtomicStats
@@ -4552,8 +4551,8 @@ private:
   std::atomic<ListenerId> _nextListenerId{1};
 
   // TLS contexts and per-instance ALPN preference
-  SSL_CTX *_sslSrv{nullptr};
-  SSL_CTX *_sslCli{nullptr};
+  SslCtxPtr _sslSrv;
+  SslCtxPtr _sslCli;
   std::vector<unsigned char> _alpnPref;
 
   // Sticky fatal (for start/init failures)
