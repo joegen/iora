@@ -72,16 +72,8 @@ bool sleepRunsUnder(pid_t shellPid)
 // waitForCommandReady() does not wait for this: it returns when the shell itself runs.
 bool waitForSleepUnder(pid_t shellPid)
 {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!sleepRunsUnder(shellPid))
-  {
-    if (std::chrono::steady_clock::now() >= deadline)
-    {
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
-  return true;
+  return iora::test::waitFor([shellPid]() { return sleepRunsUnder(shellPid); },
+                             std::chrono::seconds(5));
 }
 } // namespace
 
