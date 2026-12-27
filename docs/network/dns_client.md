@@ -74,7 +74,7 @@ NameResolver (name_resolver.hpp) vs DnsClient (dns_client.hpp). NameResolver is 
 
 ### Component Relationships
 
-`DnsClient` owns the four backing components by `shared_ptr` and (re)creates them in `initialize()`:
+`DnsClient` owns its configuration by value and three components by `shared_ptr`. The constructor creates the components in `initialize()`; a change of the configuration replaces all four members with those of a new client (§6):
 
 ```
 DnsClient  (dns_client.hpp:207)
@@ -152,7 +152,7 @@ sequenceDiagram
 | Thread | Responsibility |
 |---|---|
 | **Caller thread** | Runs the synchronous accessors (`resolveA`/`resolveSRV`/`query`/…); blocks on `std::future::wait_for` inside `DnsTransport::queryMultiple` (`dns_transport.hpp:1173`). Immediate submission errors invoke the async callback here, **before `resolveA` returns**: no transport (`dns_client.hpp:1202-1207`), transport not running (`dns_transport.hpp:1203-1207`), registration refused because a `stop()` raced the submit (`:1231-1239`), or a send/connect failure (`:1253-1263`). A cache hit (positive or negative) in `DnsClient::queryAsync` also calls back here. |
-| **Thread calling `stop()`** | `DnsTransport::stop()` fails every still-pending query with `DnsTransportException("Transport stopped")` from the stopping thread (`dns_transport.hpp:1067-1068`) — the destructor of `DnsClient` or an explicit `stop()`. After a change of the configuration (`updateConfig`, `setDnsServers`, …) the old transport usually ends later, on its own cleanup thread, and the callbacks of its open queries then run there (§6). |
+| **Thread calling `stop()`** | `DnsTransport::stop()` fails every still-pending query with `DnsTransportException("Transport stopped")` from the stopping thread (`dns_transport.hpp:1067-1068`) — the destructor of `DnsClient` or an explicit `stop()`. After a change of the configuration (`updateConfig`, `setDnsServers`, …) the old transport usually ends later, on its own cleanup thread. The callbacks of `resolveA(host, callback)` queries that are still open then run there (§6). |
 | **Transport engine I/O thread** | Owned by the two `Transport` engines. Delivers normal DNS responses: `onData` → `DnsMessage::parse` → `processResponse` → `completeQuery` → user callback. |
 | **`DnsRetryTimer` (TimerService) thread** | Fires the per-query timeout callback, which drives retransmissions (claims the retry and schedules the backoff re-send via `retryQuery`) and, on the last attempt, the terminal timeout completion (§3.4). A timeout's user callback runs here. |
 | **Cleanup thread** (`_cleanupThread`) | A 10-second orphan-only backstop (`cleanupExpiredQueries`) that FAILS (never retries) queries left orphaned — expired AND with no live timer (e.g. a reschedule rejected during drain); those completion callbacks run here. |
@@ -696,12 +696,13 @@ Cost: the secondary is tried only after the primary's **built-in** failover has 
 
 `DnsClient` itself carries no lock; it is move-only and expected to be constructed, configured, and destroyed by one owner.
 
-**Changing the configuration.** `updateConfig`, `setDnsServers`, `addDnsServer` and `removeDnsServer` build and start a complete new client with the new configuration. Only when it runs does it take the place of the old one.
+**Changing the configuration.** `updateConfig`, `setDnsServers`, `addDnsServer` and `removeDnsServer` build and start a complete new client with the new configuration. Only when it runs does it take the place of the old one. `addDnsServer` with a server that is already in the list does nothing: the cache stays, and a stopped client stays stopped.
 
-- **If the change fails**, the call throws and the client stays as it was: same servers, same cache, still running or still stopped. All errors derive from `std::exception`: `dns::DnsTransportException` for an empty server list; `core::TimerException` or `dns::DnsResolverException` when no file descriptor is free (which one depends on the step that fails); `std::system_error` when no thread can start.
+- **If the change fails**, the call throws and the client stays as it was: same servers, same cache, still running or still stopped. All errors derive from `std::exception`, so catch that type: `dns::DnsTransportException` for an empty server list; `core::TimerException` or `dns::DnsResolverException` when no file descriptor is free; `std::system_error` or `dns::DnsResolverException` when no thread can start. Which one you get depends on the step that fails.
 - **A change needs 12 free file descriptors** with the default transport mode (UDP and TCP), because the old transport still has its own.
-- **After a good change** the client runs, also if it was stopped before. The cache is new and empty. A TTL set with `setCacheTtl` and the cleanup callback are gone.
-- **The old transport goes on for a short time.** Its cleanup thread ends it, normally within 10 seconds; up to 10 seconds plus `DnsConfig::timeout` after queries with a callback; longer while a query is open. If a query is still open then, its callback gets `DnsTransportException("Transport stopped")`, possibly after the client was destroyed.
+- **After a good change** the client runs, also if it was stopped before. The cache is new and empty. A TTL set with `setCacheTtl`, the cleanup callback and a seed set with `setRngSeed` are gone.
+- **The old transport goes on for a short time.** Its cleanup thread ends it, normally within 10 seconds. After queries through the resolver with a callback (`queryAsync`, `resolveServiceDomainAsync`, …) it can take up to 10 seconds plus `DnsConfig::timeout`.
+- **A query that is still open** ends in one of two ways. A query through the resolver keeps the old transport alive until it ends, so its answer can still come from the old servers. A query of `resolveA(host, callback)` or `resolveAAsync` does not keep it alive: when the old transport ends first, it gets `DnsTransportException("Transport stopped")`. Both can happen after the client was destroyed.
 - **Do not change the configuration while a query is open, and not from a DNS callback.** The program can crash.
 
 `start()`, `stop()` and queries may run on different threads at the same time. One limit applies to a query that was open during `stop()` and whose thread continues only after the next `start()`: see §10, "A query from before a restart can disturb a query after it".
