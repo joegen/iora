@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Version** | 1.25 |
+| **Version** | 1.26 |
 | **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/network/transport.hpp` |
@@ -43,6 +43,7 @@
 | 1.23 | 2026-12-26 | **A running transport takes a renewed TLS certificate** (tracker 2026-12-26-18). New `Transport::reloadTlsCertificates()` with `TlsReloadInfo`/`TlsReloadResult` (§2.5, §6.3, §7.4, §8.2, §8.3): new connections use the new certificate, open connections go on, a bad file changes nothing. **ALPN repaired:** the server now answers with exactly one name, chosen by its own order, and ends the handshake when no name is common (§7.4). Corrected: `verifyPeerNames` are set again on each new server context, not only in `start()`. |
 | 1.24 | 2026-12-27 | **A silently dropped SIP connection is found in seconds** (tracker 2026-12-26-17). New field `tcpUserTimeout` (`TCP_USER_TIMEOUT`, off by default; §7.2). `forSipTcp()` sets it to 20 s, with `tcpKeepalive.idle` 10 (was 120) and `tcpKeepalive.interval` 4 (was 10) (§7.6). `tcpKeepalive.count` has no effect while the new field is set. |
 | 1.25 | 2026-12-27 | **A connection can skip the name check** (tracker coding_trackers `tasks/iora_sip/2026-12-27-2`). New field `TlsClientOptions::checkName`, default `true` (§3.11). |
+| 1.26 | 2026-12-27 | **One busy connection or socket no longer holds the I/O thread** (trackers 2026-12-27-1 and 2026-11-12-1). The TCP engine reads about 64 KB from one connection, the UDP engine 16 datagrams from one socket, and then serves the others (§7.2 `useEdgeTriggered`, §10). Before, a peer that sent faster than `onData` handled blocked other sessions, timers, sends and `stop()`. A UDP client session now reads on after an empty datagram. |
 
 ---
 
@@ -852,7 +853,7 @@ All fields are members of `TransportConfig` (`transport_types.hpp`). `std::chron
 | `ioReadChunk` | `std::size_t` | `65536` (64 KB) | Read buffer size. |
 | `maxWriteQueue` | `std::size_t` | `1024` | Max queued payloads per session; must be `>= 1` (the TCP engine's `start()` rejects `0` with `Config`). Enforced on the I/O thread (overflow is reported asynchronously via `onClose`; `send()` already returned `true`). TCP/TLS never silently drop: overflow always terminates the session. An established session closes `WriteBackpressure`; a setup-phase buffer (TCP connect, TLS handshake, named-host resolve) discards the overflowing payload and closes `WriteBackpressure` + `ENOBUFS` at setup completion before any byte is sent (a failed setup still reports `Connect`/`TLSHandshake`). UDP: per `closeOnBackpressure`. |
 | `closeOnBackpressure` | `bool` | `true` | UDP only: on write-queue overflow close the session (`WriteBackpressure`); if `false`, drop the **oldest** queued datagram. Ignored by the TCP engine (stream sessions always close on overflow). |
-| `useEdgeTriggered` | `bool` | `true` | Use `EPOLLET`. |
+| `useEdgeTriggered` | `bool` | `true` | Use `EPOLLET`. The engines do not empty a socket in one go: they read a limited group (TCP and TLS about 64 KB, UDP 16 datagrams), arm the socket again with `epoll_ctl(MOD)`, and serve the others. This works the same with `false`. The limits are constants, not settings. |
 | `enableTcpNoDelay` | `bool` | `true` | Set `TCP_NODELAY` (TCP only). |
 | `soRcvBuf` | `int` | `0` | `SO_RCVBUF`; `0` = OS default. |
 | `soSndBuf` | `int` | `0` | `SO_SNDBUF`; `0` = OS default. |
@@ -1198,6 +1199,8 @@ static constexpr unsigned kSipHostFlags   = 0x2u | 0x20u;   // RFC 5922: NO_WILD
 | **Write-queue accounting is on the I/O thread** | `maxWriteQueue` is enforced when the I/O thread processes each `Send`, so a burst accepted by `send()` can exceed the cap before the overflow close is reported. | Tracked (backlog 2026-09-24-3). |
 | **`sendSyncCancellable` post-enqueue cancel is advisory** | Because current-engine completion is immediate at enqueue, a `cancel()` observed after the bytes are accepted still returns after they are already queued and will be sent. | Consequence of the current engines' enqueue-time completion above. |
 | **`ReadMode::Disabled` on UDP still incurs `recv()`** | UDP multiplexes many virtual sessions over one shared socket, so `setReadEnabled` cannot remove `EPOLLIN` for a single session; disabled UDP sessions still `recv()` and drop the data at the dispatch handler. TCP removes `EPOLLIN` and avoids the syscall. | By design (shared-socket UDP). |
+| **Data that still waits can be lost when a TCP/TLS connection closes** | The engine reads about 64 KB from one connection and then runs commands and other sessions. If the connection closes while more than that waits, the rest is dropped. This happens when the application, `stop()` or an engine limit closes it, or when a send fails because the peer has closed or reset the connection. If only the peer closes, nothing is lost: the engine reads to the end of the data first. | Accepted: it needs more than 64 KB of unread data and a close at the same moment. |
+| **TLS messages without data do not count toward the read limit** | OpenSSL handles them (for example key updates) inside one `SSL_read` call. A peer that finished the TLS handshake and sends only those without a pause can hold the I/O thread. | Accepted. |
 | **`BufferOverflow` is terminal per session** | Once a `Sync`-mode append exceeds `maxSyncReceiveBuffer`, the buffer's overflow flag is set and never cleared (dropped bytes corrupt the stream irrecoverably); a retry re-reports `BufferOverflow`. The caller **must** close the session. | By design (N-2). |
 | **`maxSessions == 0` leaves per-session receive memory unbounded on a stream transport** | `maxSessions` is the only bound on aggregate per-session receive memory; `0` (the default) means the effective ceiling is the process fd limit. Set it explicitly on untrusted stream transports. The limit then also refuses your own outgoing connects, because both kinds share one count. | By design; document + set per deployment. |
 | **A certificate file cut between two certificates is loaded** | `reloadTlsCertificates()` and `start()` accept a file that ends exactly between two certificates, because it is a complete, shorter chain. New connections then lack the intermediate certificate, and a peer that does not know it refuses them. The next reload with the whole file repairs it. | By design: a chain can be shorter on purpose. Write files with a rename (§7.4). |
