@@ -140,6 +140,17 @@ public:
       return StartResult::err(TransportErrorInfo{TransportError::Config, "eventfd: " + lastErr()});
     }
     addEpoll(_eventFd, EPOLLIN);
+    // Commands queued before start() (addListener() on a stopped engine) were pushed while
+    // _eventFd was -1, so no wakeup was written for them: signal the fresh eventfd so the
+    // first epoll_wait processes them.
+    {
+      std::lock_guard<std::mutex> g(_qmx);
+      if (!_q.empty())
+      {
+        std::uint64_t one = 1;
+        (void)::write(_eventFd, &one, sizeof(one));
+      }
+    }
     _timerFd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (_timerFd < 0)
     {
@@ -159,40 +170,52 @@ public:
       batchCfg.loadFactor = _config.batching.loadFactor;
       _batchProcessor = std::make_unique<EventBatchProcessor>(batchCfg);
     }
-    _loop = std::thread([this]
+    try
     {
-      // Block SIGPIPE on this I/O thread, as the FIRST action before any dispatch.
-      // Defense-in-depth parity with TcpEngine: all sends here already pass MSG_NOSIGNAL
-      // and UDP has no TLS/SSL write path, so there is no current SIGPIPE source -- but a
-      // thread-directed SIGPIPE blocked here stays pending, is never unblocked/drained,
-      // and is discarded at thread exit (library-safe, no process-wide disposition
-      // change). A thread/child process created from an I/O-thread callback inherits this
-      // blocked mask (survives exec), so reset SIGPIPE in a fork+exec child. (2026-09-25-17)
-      sigset_t sigpipeSet;
-      sigemptyset(&sigpipeSet);
-      sigaddset(&sigpipeSet, SIGPIPE);
-      pthread_sigmask(SIG_BLOCK, &sigpipeSet, nullptr);
-      // Publish this thread as the I/O thread FIRST, before any dispatch.
-      stampIoThread();
-      // try/catch so the deferred self-destruct deleter runs on EVERY loop()
-      // exit; moved to a local and invoked LAST (delete-this-at-thread-end).
-      try
+      _loop = std::thread([this]
       {
-        loop();
-      }
-      catch (...)
-      {
-        std::fprintf(stderr, "WARNING: UdpEngine I/O loop terminated by exception.\n");
-      }
-      // Clear the I/O-thread stamp AFTER the loop unwinds, BEFORE self-destruct.
-      clearIoThread();
-      std::function<void()> sd;
-      sd.swap(_selfDestruct);
-      if (sd)
-      {
-        sd();
-      }
-    });
+        // Block SIGPIPE on this I/O thread, as the FIRST action before any dispatch.
+        // Defense-in-depth parity with TcpEngine: all sends here already pass MSG_NOSIGNAL
+        // and UDP has no TLS/SSL write path, so there is no current SIGPIPE source -- but a
+        // thread-directed SIGPIPE blocked here stays pending, is never unblocked/drained,
+        // and is discarded at thread exit (library-safe, no process-wide disposition
+        // change). A thread/child process created from an I/O-thread callback inherits this
+        // blocked mask (survives exec), so reset SIGPIPE in a fork+exec child. (2026-09-25-17)
+        sigset_t sigpipeSet;
+        sigemptyset(&sigpipeSet);
+        sigaddset(&sigpipeSet, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &sigpipeSet, nullptr);
+        // Publish this thread as the I/O thread FIRST, before any dispatch.
+        stampIoThread();
+        // try/catch so the deferred self-destruct deleter runs on EVERY loop()
+        // exit; moved to a local and invoked LAST (delete-this-at-thread-end).
+        try
+        {
+          loop();
+        }
+        catch (...)
+        {
+          std::fprintf(stderr, "WARNING: UdpEngine I/O loop terminated by exception.\n");
+        }
+        // Clear the I/O-thread stamp AFTER the loop unwinds, BEFORE self-destruct.
+        clearIoThread();
+        std::function<void()> sd;
+        sd.swap(_selfDestruct);
+        if (sd)
+        {
+          sd();
+        }
+      });
+    }
+    catch (const std::exception &ex)
+    {
+      const std::string reason = std::string("thread start: ") + ex.what();
+      // First cleanupFail(): a stop() inside onError must find an engine that does not run,
+      // or it queues a Shutdown that ends the next good start.
+      cleanupFail();
+      error(TransportError::Config, reason);
+      return StartResult::err(TransportErrorInfo{TransportError::Config, reason});
+    }
     return StartResult::ok();
   }
   void stop() override

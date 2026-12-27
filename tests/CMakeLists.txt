@@ -113,6 +113,7 @@ set(NETWORK_TESTS
     network/iora_test_tcp_engine_timers
     network/iora_test_udp_engine
     network/iora_test_udp_engine_teardown_race
+    network/iora_test_failed_thread_start
     network/iora_test_transport_improvements
     network/iora_test_webhook_transport
     network/iora_test_websocket_frame
@@ -379,6 +380,11 @@ endforeach()
 # stalling the whole run (tracker 2026-09-24-31; project lesson "bounded background gates").
 if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_dns_transport_retry)
     set_tests_properties(network::iora_test_dns_transport_retry PROPERTIES TIMEOUT 60)
+endif()
+
+# A UDP listener that start() never binds must fail this test and not stall the run.
+if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_failed_thread_start)
+    set_tests_properties(network::iora_test_failed_thread_start PROPERTIES TIMEOUT 60)
 endif()
 
 # The query-id race row runs 200 rounds against a full id table; an endless choose/register loop
@@ -722,6 +728,7 @@ set(IORA_SANITIZED_TEST_TARGETS
     iora_test_udp_connect_then_send
     iora_test_udp_engine
     iora_test_udp_engine_teardown_race
+    iora_test_failed_thread_start
     iora_test_batch_processor
 
     # Web asset-pipeline getTemplate reload-safety (H1, web slice 2026-09-22): the

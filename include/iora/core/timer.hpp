@@ -651,8 +651,12 @@ public:
       initialize();
       return LifecycleResult(true, LifecycleState::Running, "Timer service started");
     }
-    catch (const TimerException &e)
+    catch (const std::exception &e)
     {
+      if (_thread.joinable())
+      {
+        throw; // The thread runs, so this is not a failed start.
+      }
       return LifecycleResult(false, currentState, std::string("Start failed: ") + e.what());
     }
   }
@@ -1048,15 +1052,12 @@ private:
       _timerFd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
       if (_timerFd < 0)
       {
-        ::close(_epollFd);
         throw TimerException(TimerError::SystemError, "timerfd_create failed", errno);
       }
 
       _eventFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
       if (_eventFd < 0)
       {
-        ::close(_timerFd);
-        ::close(_epollFd);
         throw TimerException(TimerError::SystemError, "eventfd create failed", errno);
       }
 
@@ -1087,24 +1088,35 @@ private:
             loggerSnapshot()->critical("Timer run loop terminated by unknown exception");
           }
         });
-
-      // Set thread name and priority if configured
-      configureThread();
-
-      // Set lifecycle state to Running
-      _accepting.store(true, std::memory_order_release);
-      _lifecycleState.store(iora::common::LifecycleState::Running, std::memory_order_release);
-
-      loggerSnapshot()->info("Timer service started successfully");
     }
+    // The try block ends here: the running thread uses the descriptors, so no catch may
+    // close them after this point.
     catch (const TimerException &e)
     {
+      cleanup();
       handleError(e.code(), e.what(), e.getErrno());
       // Always rethrow from initialize() — a partially initialized
       // TimerService is non-functional (zombie state). throwOnSystemError
       // only applies to runtime errors, not construction failures.
       throw;
     }
+    catch (const std::exception &e)
+    {
+      // std::thread throws std::system_error when no thread is free.
+      _running.store(false, std::memory_order_release);
+      cleanup();
+      handleError(TimerError::SystemError, std::string("timer start failed: ") + e.what(), 0);
+      throw;
+    }
+
+    // Set thread name and priority if configured
+    configureThread();
+
+    // Set lifecycle state to Running
+    _accepting.store(true, std::memory_order_release);
+    _lifecycleState.store(iora::common::LifecycleState::Running, std::memory_order_release);
+
+    loggerSnapshot()->info("Timer service started successfully");
   }
 
   void configureThread()
