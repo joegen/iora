@@ -798,7 +798,9 @@ public:
   /// The transport reads clientTls exactly once (at initialization), so a
   /// post-initialization change would silently no-op. Rather than mislead, this
   /// fails loud once the transport is initialized (read-only-after-start, arch
-  /// M-3/HI-6). Set the CA / client cert / verify mode before any request.
+  /// M-3/HI-6). Set the CA / client cert / verify mode before any request. If the
+  /// transport could not start (for example a wrong certificate file), it is not
+  /// initialized, and this may be called again.
   /// \throws std::logic_error if called after the transport is initialized.
   void setTlsConfig(const TlsConfig &config)
   {

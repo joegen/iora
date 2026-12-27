@@ -317,7 +317,7 @@ TEST_CASE("HttpClient: after a failure at any step of the start, the next call w
   bool started = false;
   int failedBeforeTransport = 0;
   int failedAfterTransport = 0;
-  for (int allowed = 0; allowed <= MAX_ALLOWED && !started; ++allowed)
+  for (int allowed = 0; allowed <= MAX_ALLOWED; ++allowed)
   {
     HttpClient client(clientConfig());
     testnet::NoFileLimitGuard limit;
@@ -346,9 +346,9 @@ TEST_CASE("HttpClient: after a failure at any step of the start, the next call w
     INFO("allowed descriptors: " << allowed);
     CHECK(client.getDnsServers() == expected);
   }
+  INFO("failed before the transport ran: " << failedBeforeTransport
+                                           << ", after: " << failedAfterTransport);
   CHECK(started);
   CHECK(failedBeforeTransport > 0);
   CHECK(failedAfterTransport > 0);
-  WARN("failed before the transport ran: " << failedBeforeTransport
-                                           << ", after: " << failedAfterTransport);
 }
