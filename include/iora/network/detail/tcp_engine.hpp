@@ -1364,7 +1364,7 @@ private:
     TlsMode tlsMode{TlsMode::None};
     SSL *ssl{nullptr};
     TlsState tlsState{TlsState::None};
-    // Track SSL_ERROR_WANT_WRITE during handshake and renegotiation.
+    // Track SSL_ERROR_WANT_WRITE during the first handshake only (later: backInHandshake).
     // I/O thread only - not thread-safe, accessed exclusively from epoll loop.
     bool tlsWantWrite{false};
 
@@ -1537,6 +1537,14 @@ private:
   static bool sessionWritable(const Session *s)
   {
     return !s->tcpConnectPending && (s->tlsMode == TlsMode::None || s->tlsState == TlsState::Open);
+  }
+
+  /// \brief True while an open TLS session is back in a handshake, for example for new keys.
+  /// OpenSSL then neither reads nor writes application data until it has what it waits for:
+  /// SSL_want() says which direction.
+  static bool backInHandshake(const Session *s)
+  {
+    return s->tlsState == TlsState::Open && ::SSL_in_init(s->ssl) != 0;
   }
 
   /// \brief Close code for a close of \p s requested as \p why (setup-close
@@ -3143,6 +3151,13 @@ private:
       return;
     }
 
+    if (backInHandshake(s))
+    {
+      // OpenSSL waits for one thing, whatever we call. So every event leads to the same call:
+      // the read, or the write if reading is off.
+      events = s->readEnabled ? (events | EPOLLIN) : ((events & ~EPOLLIN) | EPOLLOUT);
+    }
+
     bool readCut = false;
     if (events & EPOLLIN)
     {
@@ -3159,9 +3174,10 @@ private:
     }
     // Peer half-close (FIN): the sole disconnect signal for a read-DISABLED session
     // (write-only, e.g. SSE), whose EPOLLIN is withheld (tracker 2026-09-11-19). This branch
-    // MUST come AFTER the read: for a read-ENABLED session the FIN co-delivers EPOLLIN, and
-    // readAvail usually closes at the end of the data (the re-lookup returns above). After a
-    // cut (readCut) data still waits: closing here would lose it, and a later read closes.
+    // MUST come AFTER the read: for a read-ENABLED session the FIN co-delivers EPOLLIN (or the
+    // handshake step above adds it), and readAvail usually closes at the end of the data (the
+    // re-lookup returns above). After a cut (readCut) data still waits: closing here would lose
+    // it, and a later read closes.
     // This branch also closes a TLS session whose SSL_read ended with "want write": without
     // that, EPOLLRDHUP would come again at once, in a busy loop. It MUST return right after
     // closeNow, which frees the Session: the EPOLLOUT block below would use freed memory.
@@ -3171,7 +3187,9 @@ private:
                eventCloseErrno(s), 0);
       return;
     }
-    if (events & EPOLLOUT)
+    // Asked after the read, which can start or end a handshake. SSL_write would take data of the
+    // peer that waits during a TLS 1.2 renegotiation for an error.
+    if ((events & EPOLLOUT) && !(s->readEnabled && backInHandshake(s)))
     {
       writePending(s);
     }
@@ -3558,9 +3576,6 @@ private:
           int ge = ::SSL_get_error(s->ssl, n);
           if (ge == SSL_ERROR_WANT_READ || ge == SSL_ERROR_WANT_WRITE)
           {
-            // Track SSL state for renegotiation - prevents epoll busy loop
-            // during mid-connection renegotiation (not just initial handshake)
-            s->tlsWantWrite = (ge == SSL_ERROR_WANT_WRITE);
             updateInterest(s);
             break;
           }
@@ -3609,9 +3624,12 @@ private:
     return false;
   }
 
+  /// \brief Send the queue until it is empty or the socket takes no more. It can end with a
+  /// read, so the session may be closed and freed afterwards.
   void writePending(Session *s)
   {
-    while (!s->wq.empty())
+    bool startRenegotiation = false;
+    while (!s->wq.empty() && !startRenegotiation)
     {
       ByteBuffer &d = s->wq.front();
       int n = 0;
@@ -3637,8 +3655,6 @@ private:
           if (ge == SSL_ERROR_WANT_WRITE || ge == SSL_ERROR_WANT_READ)
           {
             s->wantWrite = true;
-            // Track SSL state for renegotiation - prevents epoll busy loop
-            s->tlsWantWrite = (ge == SSL_ERROR_WANT_WRITE);
             updateInterest(s);
             break;
           }
@@ -3688,6 +3704,10 @@ private:
         {
           // Full buffer sent - remove it from queue
           s->wq.pop_front();
+          // OpenSSL puts a TLS 1.2 renegotiation off while a record is half sent. The next
+          // SSL_read or SSL_write starts it, and only SSL_read accepts data of the peer then.
+          startRenegotiation = s->readEnabled && s->tlsState == TlsState::Open &&
+                               ::SSL_renegotiate_pending(s->ssl) != 0;
         }
       }
     }
@@ -3697,6 +3717,10 @@ private:
       s->wantWrite = false;
       cancelWriteStallTimeout(s);
       updateInterest(s);
+    }
+    if (startRenegotiation)
+    {
+      readAvail(s); // may close and free s
     }
   }
 
@@ -3712,10 +3736,26 @@ private:
     // 2026-09-11-19). A read-disabled (write-only, e.g. SSE) session withholds
     // EPOLLIN, so EPOLLRDHUP is its ONLY peer-FIN signal; without it a graceful
     // client close is invisible to epoll and the disconnect observer never fires.
-    // Harmless for read-enabled sessions: their FIN co-delivers EPOLLIN. readAvail
-    // closes at the end of the data, and onSession does not close on EPOLLRDHUP
-    // when readAvail stopped at its limit.
+    // Harmless for read-enabled sessions: their FIN co-delivers EPOLLIN, or onSession
+    // adds it while OpenSSL waits to send. readAvail closes at the end of the data, and
+    // onSession does not close on EPOLLRDHUP when readAvail stopped at its limit.
     ev |= EPOLLRDHUP;
+    if (_config.useEdgeTriggered)
+    {
+      ev |= EPOLLET;
+    }
+    // OpenSSL waits for one direction, for reads and writes alike. Any other event would be
+    // true already and come again at once: a busy loop. With reading off and nothing to send
+    // nobody would use the event.
+    if (backInHandshake(s))
+    {
+      if (s->readEnabled || !s->wq.empty())
+      {
+        ev |= ::SSL_want(s->ssl) == SSL_WRITING ? EPOLLOUT : EPOLLIN;
+      }
+      modEpoll(s->fd, ev);
+      return;
+    }
     // C5 read-gate (braced per R-FMT-5, CF-L4). CF-M2: during the TLS handshake
     // force EPOLLIN regardless of readEnabled — handshake reads
     // (SSL_ERROR_WANT_READ) are protocol-level, not application data, so
@@ -3726,11 +3766,7 @@ private:
     {
       ev |= EPOLLIN;
     }
-    if (_config.useEdgeTriggered)
-    {
-      ev |= EPOLLET;
-    }
-    // EPOLLOUT policy. Outside the TLS handshake: pending writes, or the TCP
+    // EPOLLOUT policy. Outside a TLS handshake: pending writes, or the TCP
     // connect still pending (keep EPOLLOUT armed so the connect completion is seen
     // even in edge-triggered mode). DURING the TLS handshake (either role): ONLY the
     // TCP connect or SSL's own SSL_ERROR_WANT_WRITE -- never queued application
@@ -3824,7 +3860,8 @@ private:
       return;
     }
 
-    if (s->wq.empty())
+    // Back in a handshake OpenSSL takes no data, so only queue it.
+    if (s->wq.empty() && !backInHandshake(s))
     {
       int n = 0;
       if (s->tlsMode != TlsMode::None && s->tlsState == TlsState::Open)

@@ -24,6 +24,7 @@
 #include <numeric>
 #include <vector>
 #include <openssl/err.h>
+#include <openssl/hmac.h>
 #include <openssl/ssl.h>
 
 using namespace std::chrono_literals;
@@ -2112,4 +2113,655 @@ TEST_CASE("RT-T3 the read limit leaves no decrypted bytes inside OpenSSL",
   CHECK(rig.inOrder.load());
   CHECK(rig.closes.load() == 0);
   CHECK_FALSE(rig.waitFailed.load());
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TLS after the first handshake: the engine sleeps while OpenSSL waits, and then goes on
+// (architecture/iora/tls_wait_direction.json)
+// ─────────────────────────────────────────────────────────────────────────────
+namespace
+{
+constexpr std::uint64_t kSleepingWakeups = 20; ///< fewer than this in 500 ms means asleep
+
+/// One engine with one TLS connection. The shared values are declared before the engine, and
+/// the destructor stops it first: the BIO callback also runs while the engine stops.
+struct TlsWaitRig
+{
+  std::atomic<SessionId> sid{0};
+  std::atomic<int> closes{0};
+  std::atomic<int> closeCode{0};
+  std::size_t answerSize{0}; ///< bytes sent for each received byte; set before start()
+  std::size_t answered{0};   ///< I/O thread only
+
+  std::atomic<std::uint32_t> eventMask{~0u};
+  std::atomic<bool> refuseAllWrites{false};
+  std::atomic<bool> refuseOneWrite{false};
+  std::atomic<bool> dropEventsAtRefusal{false};
+  std::atomic<int> refused{0};
+  SSL *engineSsl{nullptr}; ///< I/O thread only; set for an engine that is the client
+
+  std::mutex mutex;
+  std::string data;
+  std::unique_ptr<TcpEngine> tx;
+
+  /// Its test hook gives the rig the SSL object, on the I/O thread. It runs for a client
+  /// with verifyPeer only.
+  struct WatchedEngine : TcpEngine
+  {
+    WatchedEngine(const TransportConfig &config, TlsWaitRig &owner) : TcpEngine(config), rig(owner)
+    {
+    }
+    X509 *fetchPeerCertificate(SSL *ssl) override
+    {
+      rig.engineSsl = ssl;
+      BIO *bio = ::SSL_get_wbio(ssl);
+      ::BIO_set_callback_arg(bio, reinterpret_cast<char *>(&rig));
+      ::BIO_set_callback_ex(bio, &TlsWaitRig::onBio);
+      return TcpEngine::fetchPeerCertificate(ssl);
+    }
+    TlsWaitRig &rig;
+  };
+
+  ~TlsWaitRig()
+  {
+    if (tx)
+    {
+      tx->stop();
+    }
+  }
+
+  void start(const TransportConfig &cfg)
+  {
+    tx = std::make_unique<WatchedEngine>(cfg, *this);
+    iora::network::detail::EngineBase::Callbacks cbs{};
+    cbs.onAccept = [this](SessionId s, const TransportAddress &) { sid = s; };
+    cbs.onConnect = [this](SessionId s, const TransportAddress &) { sid = s; };
+    cbs.onData = [this](SessionId s, iora::core::BufferView bytes,
+                        std::chrono::steady_clock::time_point)
+    {
+      for (std::size_t i = 0; answerSize != 0 && i < bytes.size(); ++i)
+      {
+        const std::string answer = tcptest::patternPayload(answered, answerSize);
+        answered += answerSize;
+        tx->send(s, answer.data(), answer.size());
+      }
+      std::lock_guard<std::mutex> lk(mutex);
+      data.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    };
+    cbs.onClose = [this](SessionId, const TransportErrorInfo &info)
+    {
+      closeCode = static_cast<int>(info.code);
+      closes++;
+    };
+    tx->setCallbacks(cbs);
+    iora::network::TcpEngineTestAccess::setSessionEventFilterHook(
+      *tx, [this](SessionId, std::uint32_t events) { return events & eventMask.load(); });
+    REQUIRE(tx->start().isOk());
+  }
+
+  std::string received()
+  {
+    std::lock_guard<std::mutex> lk(mutex);
+    return data;
+  }
+
+  bool waitForData(const std::string &want)
+  {
+    return tcptest::waitFor([&] { return closes != 0 || received().size() >= want.size(); },
+                            5000ms) &&
+           received() == want;
+  }
+
+  void send(const std::string &payload)
+  {
+    REQUIRE(tx->send(sid, payload.data(), payload.size()));
+  }
+
+  /// Everything that was posted to the I/O thread before this call has run after it.
+  bool ioDone()
+  {
+    return tcptest::runOnIo(*tx, [] {});
+  }
+
+  std::uint64_t wakeupsIn500ms()
+  {
+    REQUIRE(ioDone());
+    const std::uint64_t before = tx->getStats().epollWakeups;
+    std::this_thread::sleep_for(500ms);
+    return tx->getStats().epollWakeups - before;
+  }
+
+  /// OpenSSL has read the server's request for a new handshake and has put it off.
+  bool renegotiationPostponed()
+  {
+    bool postponed = false;
+    return tcptest::runOnIo(*tx,
+                            [&]
+                            {
+                              postponed = ::SSL_in_init(engineSsl) == 0 &&
+                                          ::SSL_renegotiate_pending(engineSsl) == 1;
+                            }) &&
+           postponed;
+  }
+
+private:
+  /// Refuses a write like a full send buffer.
+  static long onBio(BIO *bio, int oper, const char *, std::size_t, int, long, int ret,
+                    std::size_t *)
+  {
+    auto *rig = reinterpret_cast<TlsWaitRig *>(::BIO_get_callback_arg(bio));
+    if (oper != BIO_CB_WRITE || (!rig->refuseAllWrites && !rig->refuseOneWrite.exchange(false)))
+    {
+      return ret;
+    }
+    if (rig->dropEventsAtRefusal)
+    {
+      rig->eventMask = 0;
+    }
+    rig->refused++;
+    BIO_clear_retry_flags(bio);
+    BIO_set_retry_write(bio);
+    return -1;
+  }
+};
+
+bool waitForConfirmation(int fd)
+{
+  return tcptest::waitFor(
+    [fd]
+    {
+      int unconfirmed = -1;
+      return ::ioctl(fd, SIOCOUTQ, &unconfirmed) == 0 && unconfirmed == 0;
+    },
+    5000ms);
+}
+
+/// A blocking OpenSSL server for TLS 1.2 with one connection from the engine. Reads and
+/// writes end after 5 s.
+struct RenegotiatingServer
+{
+  testtls::TestPki pki;
+  std::shared_ptr<testtls::TestPki::Leaf> leaf{pki.leaf("server", {"IP:127.0.0.1"})};
+  std::unique_ptr<SSL_CTX, decltype(&::SSL_CTX_free)> ctx{::SSL_CTX_new(::TLS_server_method()),
+                                                          &::SSL_CTX_free};
+  testnet::ScopedFd listener;
+  testnet::ScopedFd fd;
+  std::unique_ptr<SSL, decltype(&::SSL_free)> ssl{nullptr, &::SSL_free};
+
+  TransportConfig engineConfig() const
+  {
+    TransportConfig cfg{};
+    cfg.clientTls.enabled = true;
+    cfg.clientTls.defaultMode = TlsMode::Client;
+    cfg.clientTls.verifyPeer = true;
+    cfg.clientTls.caFile = pki.caFile->path;
+    return cfg;
+  }
+
+  void connectEngine(TlsWaitRig &rig)
+  {
+    REQUIRE(::SSL_CTX_set_max_proto_version(ctx.get(), TLS1_2_VERSION) == 1);
+    REQUIRE(::SSL_CTX_use_certificate_file(ctx.get(), leaf->certFile->path.c_str(),
+                                           SSL_FILETYPE_PEM) == 1);
+    REQUIRE(::SSL_CTX_use_PrivateKey_file(ctx.get(), leaf->keyFile->path.c_str(),
+                                          SSL_FILETYPE_PEM) == 1);
+    std::uint16_t port = 0;
+    listener = testnet::bindLoopbackV4Ephemeral(SOCK_STREAM, port);
+    REQUIRE(::listen(listener.get(), 1) == 0);
+    REQUIRE(rig.tx->connect("127.0.0.1", port, TlsMode::Client).isOk());
+
+    fd = testnet::ScopedFd(tcptest::acceptWithin(listener.get(), 5000ms));
+    REQUIRE(fd.get() >= 0);
+    timeval tv{};
+    tv.tv_sec = 5;
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int one = 1;
+    ::setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    ssl.reset(::SSL_new(ctx.get()));
+    ::SSL_set_fd(ssl.get(), fd.get());
+    REQUIRE(::SSL_accept(ssl.get()) == 1);
+    REQUIRE(tcptest::waitFor([&] { return rig.sid != 0; }));
+  }
+
+  /// Sends a HelloRequest. The answer is read only by a later read().
+  void askForNewHandshake()
+  {
+    REQUIRE(::SSL_renegotiate(ssl.get()) == 1);
+    REQUIRE(::SSL_do_handshake(ssl.get()) == 1);
+  }
+
+  bool bytesArrive() const
+  {
+    pollfd p{fd.get(), POLLIN, 0};
+    return ::poll(&p, 1, 5000) == 1;
+  }
+
+  bool write(const std::string &payload)
+  {
+    return ::SSL_write(ssl.get(), payload.data(), static_cast<int>(payload.size())) ==
+           static_cast<int>(payload.size());
+  }
+
+  std::string read(std::size_t want)
+  {
+    std::string out(want, '\0');
+    std::size_t got = 0;
+    while (got < want)
+    {
+      const int n = ::SSL_read(ssl.get(), &out[got], static_cast<int>(want - got));
+      if (n <= 0)
+      {
+        break;
+      }
+      got += static_cast<std::size_t>(n);
+    }
+    out.resize(got);
+    return out;
+  }
+
+  /// The client's Finished message of the last handshake. A new handshake changes it.
+  std::string lastHandshake() const
+  {
+    char finished[EVP_MAX_MD_SIZE];
+    return std::string(finished, ::SSL_get_peer_finished(ssl.get(), finished, sizeof(finished)));
+  }
+};
+
+std::string hkdfExpandLabel(const std::string &secret, const std::string &label, std::size_t size)
+{
+  const std::string full = "tls13 " + label;
+  std::string info{'\0', static_cast<char>(size), static_cast<char>(full.size())};
+  info += full;
+  info += '\0';
+  info += '\x01';
+  unsigned char out[EVP_MAX_MD_SIZE];
+  unsigned int outSize = sizeof(out);
+  REQUIRE(::HMAC(::EVP_sha256(), secret.data(), static_cast<int>(secret.size()),
+                 reinterpret_cast<const unsigned char *>(info.data()), info.size(), out,
+                 &outSize) != nullptr);
+  return std::string(reinterpret_cast<char *>(out), size);
+}
+
+/// Makes TLS 1.3 records (TLS_AES_128_GCM_SHA256) from a traffic secret. OpenSSL itself
+/// cannot send half a key update.
+class RecordMaker
+{
+public:
+  explicit RecordMaker(const std::string &secret)
+    : _key(hkdfExpandLabel(secret, "key", 16)), _iv(hkdfExpandLabel(secret, "iv", 12))
+  {
+  }
+
+  std::string data(const std::string &payload) { return seal(payload, SSL3_RT_APPLICATION_DATA); }
+  std::string handshake(const std::string &part) { return seal(part, SSL3_RT_HANDSHAKE); }
+
+private:
+  std::string seal(std::string inner, int type)
+  {
+    constexpr int kTagSize = 16;
+    inner += static_cast<char>(type);
+    const std::size_t size = inner.size() + kTagSize;
+    std::string header{'\x17', '\x03', '\x03', static_cast<char>(size >> 8),
+                       static_cast<char>(size)};
+    std::string nonce = _iv;
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+      nonce[11 - i] = static_cast<char>(nonce[11 - i] ^ static_cast<char>(_sequence >> (8 * i)));
+    }
+    ++_sequence;
+
+    const auto bytes = [](std::string &s) { return reinterpret_cast<unsigned char *>(&s[0]); };
+    std::string sealed(size, '\0');
+    int n = 0;
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&::EVP_CIPHER_CTX_free)> cipher(
+      ::EVP_CIPHER_CTX_new(), &::EVP_CIPHER_CTX_free);
+    REQUIRE(::EVP_EncryptInit_ex(cipher.get(), ::EVP_aes_128_gcm(), nullptr, bytes(_key),
+                                 bytes(nonce)) == 1);
+    REQUIRE(::EVP_EncryptUpdate(cipher.get(), nullptr, &n, bytes(header),
+                                static_cast<int>(header.size())) == 1);
+    REQUIRE(::EVP_EncryptUpdate(cipher.get(), bytes(sealed), &n, bytes(inner),
+                                static_cast<int>(inner.size())) == 1);
+    REQUIRE(::EVP_EncryptFinal_ex(cipher.get(), bytes(sealed) + n, &n) == 1);
+    REQUIRE(::EVP_CIPHER_CTX_ctrl(cipher.get(), EVP_CTRL_GCM_GET_TAG, kTagSize,
+                                  bytes(sealed) + inner.size()) == 1);
+    return header + sealed;
+  }
+
+  std::string _key;
+  std::string _iv;
+  std::uint64_t _sequence{0};
+};
+
+/// A TLS 1.3 client without a certificate. OpenSSL makes the handshake and reads; the test
+/// makes all records that the client sends afterwards.
+struct HalfKeyUpdateClient
+{
+  testtls::BareTlsClient tls{TLS1_3_VERSION, nullptr};
+  std::string secret;
+
+  void connect(std::uint16_t port)
+  {
+    REQUIRE(::SSL_CTX_set_ciphersuites(tls.ctx.get(), "TLS_AES_128_GCM_SHA256") == 1);
+    SSL_CTX_set_app_data(tls.ctx.get(), this);
+    ::SSL_CTX_set_keylog_callback(tls.ctx.get(), &HalfKeyUpdateClient::onKeyLog);
+    REQUIRE(tls.connect(port) == 1);
+    REQUIRE(secret.size() == 32);
+  }
+
+  bool write(const std::string &records)
+  {
+    return ::send(tls.fd.get(), records.data(), records.size(), MSG_NOSIGNAL) ==
+           static_cast<ssize_t>(records.size());
+  }
+
+  /// True if no application data has arrived. Session tickets do not count.
+  bool gotNothing()
+  {
+    const int flags = ::fcntl(tls.fd.get(), F_GETFL);
+    ::fcntl(tls.fd.get(), F_SETFL, flags | O_NONBLOCK);
+    char byte = 0;
+    ::ERR_clear_error();
+    const int n = ::SSL_read(tls.ssl.get(), &byte, 1);
+    const bool nothing = n <= 0 && ::SSL_get_error(tls.ssl.get(), n) == SSL_ERROR_WANT_READ;
+    ::fcntl(tls.fd.get(), F_SETFL, flags);
+    return nothing;
+  }
+
+private:
+  static void onKeyLog(const SSL *ssl, const char *line)
+  {
+    static const std::string kLabel = "CLIENT_TRAFFIC_SECRET_0 ";
+    const std::string text(line);
+    if (text.compare(0, kLabel.size(), kLabel) != 0)
+    {
+      return;
+    }
+    auto *client = static_cast<HalfKeyUpdateClient *>(
+      SSL_CTX_get_app_data(::SSL_get_SSL_CTX(ssl)));
+    const std::string hex = text.substr(text.rfind(' ') + 1);
+    client->secret.clear();
+    for (std::size_t i = 0; i + 1 < hex.size(); i += 2)
+    {
+      client->secret += static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16));
+    }
+  }
+};
+} // namespace
+
+TEST_CASE("WD-T1 the engine sleeps while its key update waits for a full send buffer",
+          "[tcp][tls][tls_wait][wd_t1]")
+{
+  constexpr std::size_t kAnswer = 2000;
+  constexpr std::size_t kMaxRequests = 500;
+  struct Variant
+  {
+    const char *name;
+    bool edgeTriggered;
+    bool peerEnds;
+  };
+  const Variant v = GENERATE(Variant{"the peer reads later", true, false},
+                             Variant{"the peer reads later, level-triggered", false, false},
+                             Variant{"the peer ends its side", true, true});
+  CAPTURE(v.name);
+
+  testtls::TestPki pki;
+  const auto leaf = pki.leaf("server", {"DNS:localhost"});
+  TransportConfig cfg = testtls::makeMtlsServerConfig(*leaf, "", false);
+  cfg.soSndBuf = 32768;
+  cfg.useEdgeTriggered = v.edgeTriggered;
+  TlsWaitRig rig;
+  rig.answerSize = kAnswer;
+  rig.start(cfg);
+  const std::uint16_t port = testnet::getFreePortTCP();
+  REQUIRE(rig.tx->addListener("127.0.0.1", port, TlsMode::Server).isOk());
+
+  testtls::BareTlsClient peer(TLS1_3_VERSION, nullptr);
+  REQUIRE(peer.connect(port) == 1);
+  int one = 1;
+  REQUIRE(::setsockopt(peer.fd.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+
+  // The peer asks for a key update before each request and never reads. The key update is then
+  // the first thing that the full send buffer refuses, and the engine reads no more requests.
+  std::size_t requests = 0;
+  bool stopped = false;
+  while (!stopped && requests < kMaxRequests)
+  {
+    REQUIRE(::SSL_key_update(peer.ssl.get(), SSL_KEY_UPDATE_REQUESTED) == 1);
+    REQUIRE(peer.write("x") == 1);
+    ++requests;
+    stopped = !tcptest::waitFor([&] { return rig.received().size() == requests; }, 2000ms);
+  }
+  INFO("requests: " << requests
+                    << "; at the maximum the kernel refused another record than the key update");
+  REQUIRE(stopped);
+
+  CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+  CHECK(rig.received().size() == requests - 1);
+  CHECK(rig.closes == 0);
+
+  if (v.peerEnds)
+  {
+    REQUIRE(::shutdown(peer.fd.get(), SHUT_WR) == 0);
+    CHECK(tcptest::waitFor([&] { return rig.closes != 0; }, 5000ms));
+    CHECK(rig.ioDone());
+    CHECK(rig.closes == 1);
+    CHECK(rig.closeCode == static_cast<int>(TransportError::PeerClosed));
+    return;
+  }
+  CHECK(peer.readExact(requests * kAnswer) == tcptest::patternPayload(0, requests * kAnswer));
+  CHECK(rig.received() == std::string(requests, 'x'));
+  CHECK(rig.closes == 0);
+}
+
+TEST_CASE("WD-T2 the engine sleeps while a TLS 1.2 server does not answer its ClientHello",
+          "[tcp][tls][tls_wait][wd_t2]")
+{
+  RenegotiatingServer server;
+  TlsWaitRig rig;
+  rig.start(server.engineConfig());
+  server.connectEngine(rig);
+  const std::string before = server.lastHandshake();
+
+  server.askForNewHandshake();
+  REQUIRE(server.bytesArrive());
+  const std::string payload = tcptest::patternPayload(0, 100);
+  rig.send(payload);
+
+  CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+  CHECK(rig.closes == 0);
+
+  CHECK(server.read(100) == payload);
+  CHECK(server.lastHandshake() != before);
+  CHECK(server.write(payload));
+  CHECK(rig.waitForData(payload));
+  CHECK(rig.closes == 0);
+}
+
+TEST_CASE("WD-T3 the engine sleeps while a TLS 1.3 client holds back half a key update",
+          "[tcp][tls][tls_wait][wd_t3]")
+{
+  // Header and body of a key update that asks for no answer.
+  const std::string kFirstPart("\x18\x00\x00\x01", 4);
+  const std::string kLastPart("\x00", 1);
+
+  testtls::TestPki pki;
+  const auto leaf = pki.leaf("server", {"DNS:localhost"});
+  TransportConfig cfg = testtls::makeMtlsServerConfig(*leaf, "", false);
+  TlsWaitRig rig;
+  HalfKeyUpdateClient client;
+  const auto connect = [&]
+  {
+    rig.start(cfg);
+    const std::uint16_t port = testnet::getFreePortTCP();
+    REQUIRE(rig.tx->addListener("127.0.0.1", port, TlsMode::Server).isOk());
+    client.connect(port);
+  };
+
+  SECTION("reading is on")
+  {
+    constexpr std::size_t kAnswer = 2000;
+    cfg.useEdgeTriggered = GENERATE(true, false);
+    CAPTURE(cfg.useEdgeTriggered);
+    rig.answerSize = kAnswer;
+    connect();
+    RecordMaker oldKey(client.secret);
+    RecordMaker newKey(hkdfExpandLabel(client.secret, "traffic upd", 32));
+
+    std::string packet = oldKey.data("x");
+    packet += oldKey.handshake(kFirstPart);
+    REQUIRE(client.write(packet));
+    REQUIRE(rig.waitForData("x"));
+
+    CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+    CHECK(client.gotNothing());
+
+    REQUIRE(client.write(oldKey.handshake(kLastPart)));
+    CHECK(client.tls.readExact(kAnswer) == tcptest::patternPayload(0, kAnswer));
+    REQUIRE(client.write(newKey.data("y")));
+    CHECK(client.tls.readExact(kAnswer) == tcptest::patternPayload(kAnswer, kAnswer));
+    CHECK(rig.received() == "xy");
+    CHECK(rig.closes == 0);
+  }
+
+  SECTION("reading is switched off")
+  {
+    connect();
+    RecordMaker oldKey(client.secret);
+    RecordMaker newKey(hkdfExpandLabel(client.secret, "traffic upd", 32));
+
+    std::string packet = oldKey.data("x");
+    packet += oldKey.handshake(kFirstPart);
+    REQUIRE(client.write(packet));
+    REQUIRE(rig.waitForData("x"));
+    REQUIRE(rig.tx->setReadEnabled(rig.sid, false));
+    REQUIRE(rig.ioDone());
+
+    const std::string last = oldKey.handshake(kLastPart);
+    REQUIRE(client.write(last.substr(0, 10)));
+    CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+    const std::string payload = tcptest::patternPayload(0, 100);
+    rig.send(payload);
+    CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+    CHECK(client.gotNothing());
+
+    // The request comes together with the end of the key update, but reading is off.
+    REQUIRE(client.write(last.substr(10) + newKey.data("y")));
+    CHECK(client.tls.readExact(payload.size()) == payload);
+    REQUIRE(rig.ioDone());
+    CHECK(rig.received() == "x");
+    REQUIRE(rig.tx->setReadEnabled(rig.sid, true));
+    CHECK(rig.waitForData("xy"));
+    CHECK(rig.closes == 0);
+  }
+}
+
+TEST_CASE("WD-T5 a TLS 1.2 renegotiation goes on after its ClientHello was refused",
+          "[tcp][tls][tls_wait][wd_t5]")
+{
+  RenegotiatingServer server;
+  TransportConfig cfg = server.engineConfig();
+  cfg.soRcvBuf = 262144;
+  TlsWaitRig rig;
+  rig.start(cfg);
+  const std::string payload = tcptest::patternPayload(0, 100);
+
+  SECTION("the engine has nothing to send")
+  {
+    server.connectEngine(rig);
+    const std::string before = server.lastHandshake();
+    rig.refuseOneWrite = true;
+    server.askForNewHandshake();
+    REQUIRE(tcptest::waitFor([&] { return rig.refused == 1; }));
+
+    REQUIRE(server.bytesArrive());
+    rig.send(payload);
+    CHECK(server.read(100) == payload);
+    CHECK(server.lastHandshake() != before);
+    CHECK(server.write(payload));
+    CHECK(rig.waitForData(payload));
+    CHECK(rig.closes == 0);
+  }
+
+  SECTION("the engine sends while data of the server waits")
+  {
+    // One event reads 4 records and stops at the read limit. The other two still wait then,
+    // and OpenSSL would take them for an error inside SSL_write.
+    constexpr std::size_t kRecord = 16384;
+    const std::string data = tcptest::patternPayload(0, 6 * kRecord);
+    server.connectEngine(rig);
+    const std::string before = server.lastHandshake();
+    rig.dropEventsAtRefusal = true;
+    rig.refuseOneWrite = true;
+    server.askForNewHandshake();
+    REQUIRE(tcptest::waitFor([&] { return rig.refused == 1; }));
+    REQUIRE(server.write(data));
+    REQUIRE(waitForConfirmation(server.fd.get()));
+    REQUIRE(rig.received().empty());
+
+    rig.eventMask = ~0u;
+    rig.send(payload);
+    CHECK(rig.waitForData(data));
+    REQUIRE(rig.closes == 0);
+    CHECK(server.read(100) == payload);
+    CHECK(server.lastHandshake() != before);
+    CHECK(rig.closes == 0);
+  }
+}
+
+TEST_CASE("WD-T6 a TLS 1.2 renegotiation that waits for a half sent record starts after it",
+          "[tcp][tls][tls_wait][wd_t6]")
+{
+  RenegotiatingServer server;
+  TlsWaitRig rig;
+  rig.start(server.engineConfig());
+  server.connectEngine(rig);
+  const std::string before = server.lastHandshake();
+  rig.refuseAllWrites = true;
+
+  SECTION("one send, the server is silent")
+  {
+    const std::string payload = tcptest::patternPayload(0, 100);
+    rig.send(payload);
+    REQUIRE(tcptest::waitFor([&] { return rig.refused > 0; }));
+    server.askForNewHandshake();
+    REQUIRE(tcptest::waitFor([&] { return rig.renegotiationPostponed(); }));
+
+    rig.refuseAllWrites = false;
+    CHECK(server.read(100) == payload);
+    REQUIRE(server.bytesArrive());
+    rig.send(payload);
+    CHECK(server.read(100) == payload);
+    CHECK(server.lastHandshake() != before);
+    CHECK(server.write(payload));
+    CHECK(rig.waitForData(payload));
+    CHECK(rig.closes == 0);
+  }
+
+  SECTION("three sends, and data of the server waits")
+  {
+    const std::string payload = tcptest::patternPayload(0, 300);
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+      rig.send(payload.substr(i * 100, 100));
+    }
+    REQUIRE(tcptest::waitFor([&] { return rig.refused > 0; }));
+    server.askForNewHandshake();
+    REQUIRE(tcptest::waitFor([&] { return rig.renegotiationPostponed(); }));
+
+    const std::string data = tcptest::patternPayload(0, 100);
+    rig.eventMask = ~static_cast<std::uint32_t>(EPOLLIN);
+    REQUIRE(rig.ioDone());
+    REQUIRE(server.write(data));
+    REQUIRE(waitForConfirmation(server.fd.get()));
+    REQUIRE(rig.received().empty());
+
+    rig.refuseAllWrites = false;
+    CHECK(rig.waitForData(data));
+    REQUIRE(rig.closes == 0);
+    rig.eventMask = ~0u;
+    CHECK(server.read(300) == payload);
+    CHECK(server.lastHandshake() != before);
+    CHECK(rig.closes == 0);
+  }
 }
