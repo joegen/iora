@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <iterator>
 #include <thread>
 #include <dirent.h>
@@ -38,6 +40,48 @@ std::string tmpPath(const std::string &name)
 std::string uniqueTag(const std::string &name)
 {
   return "iora_sr_" + name + "_" + std::to_string(getpid());
+}
+
+// True when the group of the shell shellPid has a second process that runs "sleep".
+bool sleepRunsUnder(pid_t shellPid)
+{
+  DIR *dir = opendir("/proc");
+  if (dir == nullptr)
+  {
+    return false;
+  }
+  bool found = false;
+  while (const dirent *entry = readdir(dir))
+  {
+    const pid_t pid = static_cast<pid_t>(std::atoi(entry->d_name));
+    if (pid <= 0 || pid == shellPid || getpgid(pid) != shellPid)
+    {
+      continue;
+    }
+    std::ifstream file("/proc/" + std::to_string(pid) + "/cmdline");
+    std::string program;
+    std::getline(file, program, '\0');
+    found = found || program == "sleep";
+  }
+  closedir(dir);
+  return found;
+}
+
+// Wait until the shell has started its "sleep". Before its exec, that child is a copy of the
+// shell with the same command line, so a search for the command line finds it too.
+// waitForCommandReady() does not wait for this: it returns when the shell itself runs.
+bool waitForSleepUnder(pid_t shellPid)
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!sleepRunsUnder(shellPid))
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return true;
 }
 } // namespace
 
@@ -608,9 +652,10 @@ TEST_CASE("ShellRunner findProcesses")
   pid_t pgid1 = getpgid(pid1);
   pid_t pgid2 = getpgid(pid2);
 
-  // Wait for actual commands to appear in process table (not just shell wrappers)
   REQUIRE(proc1.waitForCommandReady(std::chrono::milliseconds(1000)) == true);
   REQUIRE(proc2.waitForCommandReady(std::chrono::milliseconds(1000)) == true);
+  REQUIRE(waitForSleepUnder(pid1));
+  REQUIRE(waitForSleepUnder(pid2));
 
   // The sh -c wrappers' command lines carry the unique tag
   auto pids = ShellRunner::findProcesses(tag + "_[ab]");
@@ -644,9 +689,10 @@ TEST_CASE("ShellRunner killProcesses")
   pid_t pgid1 = getpgid(pid1);
   pid_t pgid2 = getpgid(pid2);
 
-  // Wait for actual commands to appear in process table (not just shell wrappers)
   REQUIRE(proc1.waitForCommandReady(std::chrono::milliseconds(1000)) == true);
   REQUIRE(proc2.waitForCommandReady(std::chrono::milliseconds(1000)) == true);
+  REQUIRE(waitForSleepUnder(pid1));
+  REQUIRE(waitForSleepUnder(pid2));
 
   // Detach so they won't be killed on scope exit
   proc1.detach();
