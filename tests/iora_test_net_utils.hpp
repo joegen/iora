@@ -701,22 +701,35 @@ struct NoFileLimitGuard
   rlimit saved{};
   bool active{false};
 
-  /// Lower the soft limit to the lowest free descriptor number, so the process's
-  /// next descriptor allocation fails with EMFILE.
-  bool exhaust()
+  /// Lower the soft limit so the process can open only \p allowed more descriptors;
+  /// the next allocation after them fails with EMFILE. Call it once per guard.
+  bool exhaust(int allowed = 0)
   {
     if (::getrlimit(RLIMIT_NOFILE, &saved) != 0)
     {
       return false;
     }
-    const int lowestFree = ::dup(STDERR_FILENO);
-    if (lowestFree < 0)
+    // dup() returns the lowest free number, so the last one is the limit.
+    std::vector<int> fds;
+    for (int i = 0; i <= allowed; ++i)
+    {
+      const int fd = ::dup(STDERR_FILENO);
+      if (fd < 0)
+      {
+        break;
+      }
+      fds.push_back(fd);
+    }
+    for (const int fd : fds)
+    {
+      ::close(fd);
+    }
+    if (fds.size() != static_cast<std::size_t>(allowed) + 1)
     {
       return false;
     }
-    ::close(lowestFree);
     rlimit lim = saved;
-    lim.rlim_cur = static_cast<rlim_t>(lowestFree);
+    lim.rlim_cur = static_cast<rlim_t>(fds.back());
     active = ::setrlimit(RLIMIT_NOFILE, &lim) == 0;
     return active;
   }

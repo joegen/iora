@@ -104,6 +104,7 @@ set(NETWORK_TESTS
     network/iora_test_http_client_exchange_deadline
     network/iora_test_http_client_retry
     network/iora_test_http_client_cancel
+    network/iora_test_http_client_failed_start
     network/iora_test_tcp_engine
     network/iora_test_tcp_engine_teardown_race
     # Not Catch2: it has its own main() and its own checks.
@@ -384,6 +385,11 @@ endif()
 # must fail this test and not stall the run (tracker 2026-10-23-3).
 if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_dns_transport_query_id)
     set_tests_properties(network::iora_test_dns_transport_query_id PROPERTIES TIMEOUT 120)
+endif()
+
+# Lowers the descriptor limit of its own process; a hang must fail this test (tracker 2026-10-23-2).
+if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_http_client_failed_start)
+    set_tests_properties(network::iora_test_http_client_failed_start PROPERTIES TIMEOUT 120)
 endif()
 
 # task-1.4 carrier-agnostic invariant probe (registered by task-2.1): a
@@ -781,6 +787,7 @@ set(IORA_SANITIZED_TEST_TARGETS
     iora_test_http_client_response_framing
     iora_test_http_client_retry
     iora_test_http_client_cancel
+    iora_test_http_client_failed_start
     iora_test_logger_external_handler_race
     iora_test_logger_self_clear_deadlock
     iora_test_logger_init_teardown_race
