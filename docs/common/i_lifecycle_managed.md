@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 1.2 |
-| **Date** | 2026-10-17 |
+| **Version** | 1.3 |
+| **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/common/i_lifecycle_managed.hpp` |
 | **Namespace** | `iora::common` |
@@ -24,6 +24,7 @@ This guide covers `iora::common::ILifecycleManaged`, the abstract interface for 
 | 1.0 | 2026-09-24 | Initial guide, authored against source. Header comments corrected in the same change: `start()` restarts from `Reset` directly to `Running` (no transition back to `Created`); `stop()` is valid from `Running` or `Draining`; the state after a drain timeout is implementer-defined; the in-flight definitions now describe what each implementer actually counts; the iora_sip-specific examples (SIP CANCEL/500, Transaction Layer) were replaced with layer-neutral wording. `lifecycleStateToString` is now `noexcept`. Implementer defects found while writing this guide are tracked in coding_trackers `tasks/iora/backlog/2026-09-24-5_timerservice-concurrent-lifecycle-transitions_P0.json`, `2026-09-24-6_threadpool-lifecycle-gaps_P0.json` and `2026-09-24-7_lifecycle-state-single-source-enumerators_P1.json`. |
 | 1.1 | 2026-10-17 | Synced to the ThreadPool lifecycle hardening (tracker `2026-09-24-6`): ThreadPool now refuses transitions and `shutdown()` called from its own workers, fails fast when destroyed from one of them, serializes `shutdown()` with the transitions (and publishes `Stopped`), rejects a task enqueued behind a completed drain, and rolls back a failed `start()` to `Reset`. Updated the implementer table, the Do-NOT list, the Thread Safety Model, the method summary and the Known Limitations; refreshed `thread_pool.hpp` line citations. Steps 13-14 review fixes: re-measured citations; `shutdown()` join scope after a forced `stop()`; `stop()` wait bound; `drain(0)` cap listed as a kept outcome. |
 | 1.2 | 2026-10-17 | `lifecycleStateToString`'s `switch` has no `default`, so a missing enumerator is a compile error (tracker `2026-09-24-7`); its test discovers the enumerators by probing values. Added a Design Decisions row and a Known Limitations entry for the GCC/Clang-only guard; repointed the ThreadPool tracker citation to `completed/`. |
+| 1.3 | 2026-12-27 | Synced to the `TimerService` failed-start fix (tracker `2026-12-27-4`): `start()` returns a failed result when no thread is free. It no longer throws in that case. |
 
 ---
 
@@ -38,7 +39,7 @@ This guide covers `iora::common::ILifecycleManaged`, the abstract interface for 
 - `DrainStats` -- `inFlightAtStart`, `remaining`, `cancelled`, `completed` (`:30-43`).
 - `lifecycleStateToString(LifecycleState)` -- the state name as a `const char *` (`:166-183`).
 
-**Technical impact.** The interface has no data and no behavior; a component opts in by inheriting it. Transitions report outcome through `LifecycleResult` rather than exceptions (the header still permits `start()` to throw, and both implementers can; see the API table), so a caller can drain a set of components and collect per-component statistics.
+**Technical impact.** The interface has no data and no behavior; a component opts in by inheriting it. Transitions report outcome through `LifecycleResult` rather than exceptions (the header still permits `start()` to throw, and `ThreadPool` can; see the API table), so a caller can drain a set of components and collect per-component statistics.
 
 ---
 
@@ -65,7 +66,7 @@ The interface does not enforce transitions; each implementer guards its own. Ver
 |---|---|---|
 | State after construction | `Running` (the constructor starts workers, `thread_pool.hpp:203`) | `Running` (the constructor calls `initialize()`, which sets `Running`, `timer.hpp:1096`) |
 | `start()` from `Running` or `Created` | success, "Already running" (`:419-436`) | success, "Already running" (`timer.hpp:630-646`) |
-| `start()` from `Reset` | restarts to `Running`; on a worker-spawn failure it joins the spawned workers, stays `Reset` and rethrows (`:438-461`) | restarts to `Running` (`:648-652`) |
+| `start()` from `Reset` | restarts to `Running`; on a worker-spawn failure it joins the spawned workers, stays `Reset` and rethrows (`:438-461`) | restarts to `Running`; when no thread is free or a system call fails, it stays `Reset` and returns a failed result |
 | `drain()` valid from | `Running` only (`:493`) | `Running` only (CAS, `:681`) |
 | `drain(0)` | waits up to **one hour** (`:510-511`) | waits with no deadline (`:805-807`) |
 | State after a drain **timeout** | stays `Draining`, `success == false` (`:525`); `drain()` cannot be retried from `Draining` (`:493`) | back to `Running` (CAS `Draining -> Running`, `:850-859`) if the run loop had not exited when the timeout was observed and no concurrent `stop()` moved the state on; otherwise it stays where it is |
@@ -262,7 +263,7 @@ inline const char *lifecycleStateToString(LifecycleState state) noexcept;
 
 | Member | Notes |
 |---|---|
-| `start()` | `Created`/`Reset` -> `Running`; may throw: `ThreadPool` on a worker-spawn failure (after rolling back to `Reset`), `TimerService` on a thread-creation `std::system_error` (it returns a failed result for its own `TimerException`) |
+| `start()` | `Created`/`Reset` -> `Running`; may throw: `ThreadPool` on a worker-spawn failure (after rolling back to `Reset`). `TimerService` returns a failed result when no thread is free or a system call fails, and stays `Reset` |
 | `drain(timeoutMs)` | `Running` -> `Draining`; blocks; `0` = no timeout per the contract (ThreadPool caps at one hour); state after a timeout is implementer-defined |
 | `stop()` | `Running`/`Draining` -> `Stopped`; exits loops/threads; keeps resources per the contract (TimerService releases its fds) |
 | `reset()` | `Stopped` -> `Reset`; releases resources |

@@ -4,8 +4,8 @@
 
 | | |
 |---|---|
-| **Version** | 1.4 |
-| **Date** | 2026-09-24 |
+| **Version** | 1.5 |
+| **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/core/timer.hpp` |
 | **Namespace** | `iora::core` |
@@ -22,6 +22,7 @@
 | 1.2 | 2026-09-11 | Synced to the null-logger fix (tracker `2026-09-10-5`): a null `std::shared_ptr<TimerLogger>` passed to `setLogger`, the logger-accepting `TimerService` constructor, or the logger-accepting `TimerServicePool` constructor is normalized to a silent default via `detail::orDefaultLogger`, so `_logger` is never null (previously a crash). Updated §8; removed the "custom-logger constructor assumes a non-null logger" known limitation. |
 | 1.3 | 2026-09-24 | DOC-4: rehomed README-only content. §3.2/§3.3 name the rejection codes (`ResourceExhausted` for `maxConcurrentTimers`/`maxPeriodicTimers`, `ServiceStopped` for a draining service); new §4.7 error-handler example (anti-patterns moved to §4.8); §7 documents `TimerStats::startTime` and what `getAggregatedStats` actually fills; Known Limitations adds the unsynchronized `startTime` and the partial aggregation; removed pointers to the deleted README section. |
 | 1.4 | 2026-09-24 | DOC-4 doc-review fixes: §8 lock ordering corrected to match §4.7 -- `_mutex` and `_handlerMutex` are never held together and `_handlerMutex` is a leaf (the §7 logging note and the §8 table row now say the same; the contrary comment at `timer.hpp` `handleError` is noted as stale). §4.7 (the error-handler section added in 1.3; the section the 1.1 row calls §4.7 is now §4.8, Anti-patterns) now lists `poke()` `SystemError`s on the `schedule*`/`cancel`/`drain`/`stop` caller's thread and a failed `start()` from `Reset`, limits "construction failures happen before a handler can be installed" to the constructor, drops the unreachable "pool has no services" `ConfigurationError` case, and restricts what an error handler on the timer thread may call; §4.8 adds the same rule for timer handlers, and Known Limitations adds the unrecoverable `stop()`/destruction-from-the-timer-thread case (including that a later `stop()` reports success without joining, so destruction then calls `std::terminate`). §7 and Known Limitations list every writer of `TimerStats::startTime` (`TimerService::reset()`, pool `resetStats()`, `getAggregatedStats(out)`), including two threads aggregating into one `out`, and cite tracker -22. The 1.0 row's original wording is restored; the README section it mentions has since been removed from the README. |
+| 1.5 | 2026-12-27 | Synced to the failed-start fix (tracker `2026-12-27-4`): when no thread is free, or a system call fails, `TimerService` closes its three descriptors. `start()` from `Reset` then returns a failed result in both cases (before: an exception when no thread was free) and calls the error handler (§4.7). |
 
 ---
 
@@ -391,7 +392,7 @@ service.start(); // Reset -> Running; re-creates fds and thread
 
 ### 4.7 Observing rejections and runtime errors with an error handler
 
-The error handler is installed with `setErrorHandler` at runtime; it is **not** a `TimerServiceConfig` field. It receives every error the service reports: schedule rejections (`ServiceStopped`, `InvalidTimeout`, `ResourceExhausted`), handler exceptions (`HandlerException`), runtime system-call failures in the run loop (`SystemError` for `timerfd_settime`/`epoll_wait`), and `SystemError` "eventfd write failed" from `poke()`, the doorbell write that `schedule*`, `cancel`, `drain` and `stop` perform. Failures of the **constructor** happen before a handler can be installed; they throw `TimerException` from the constructor. A later `start()` from `Reset` re-runs the same initialization: if it fails, the installed handler is called (on the `start()` caller's thread) and `start()` returns a failed `LifecycleResult` ("Start failed: ...") instead of throwing. `TimerError::ConfigurationError` never reaches the handler; it appears only in a `TimerException` thrown by `TimerServicePool::getLeastLoadedService()` when the pool has no services, which cannot happen in practice (both pool constructors clamp the service count to at least 1 and no API removes a service).
+The error handler is installed with `setErrorHandler` at runtime; it is **not** a `TimerServiceConfig` field. It receives every error the service reports: schedule rejections (`ServiceStopped`, `InvalidTimeout`, `ResourceExhausted`), handler exceptions (`HandlerException`), runtime system-call failures in the run loop (`SystemError` for `timerfd_settime`/`epoll_wait`), and `SystemError` "eventfd write failed" from `poke()`, the doorbell write that `schedule*`, `cancel`, `drain` and `stop` perform. Failures of the **constructor** happen before a handler can be installed; they throw from the constructor: `TimerException` when a system call fails, `std::system_error` when no thread is free. A later `start()` from `Reset` re-runs the same initialization: if it fails, the installed handler is called (on the `start()` caller's thread) and `start()` returns a failed `LifecycleResult` ("Start failed: ...") instead of throwing. `TimerError::ConfigurationError` never reaches the handler; it appears only in a `TimerException` thrown by `TimerServicePool::getLeastLoadedService()` when the pool has no services, which cannot happen in practice (both pool constructors clamp the service count to at least 1 and no API removes a service).
 
 ```cpp
 auto config = TimerConfigBuilder().maxConcurrentTimers(2).build();
@@ -513,7 +514,7 @@ stateDiagram-v2
 
 | Method | Precondition | Effect |
 |---|---|---|
-| `start()` | `Created` or `Reset` | From `Created` (auto-started) it is a success no-op; from `Reset` it re-runs `initialize()` (new fds + thread). |
+| `start()` | `Created` or `Reset` | From `Created` (auto-started) it is a success no-op; from `Reset` it re-runs `initialize()` (new fds + thread). If a system call fails or no thread is free, it returns a failed result, stays `Reset`, leaves no descriptor open, and can be called again. |
 | `drain(timeoutMs = 30000)` | `Running` | Stops accepting; cancels all active periodic timers (both budgets), plus far-future one-shots when `timeoutMs > 0`; waits on `_drainCV`; on a genuine timeout (run loop alive) restores `Running`. `timeoutMs == 0` waits indefinitely but still terminates (periodics cancelled); a concurrent `stop()`/error-exit releases it via the `_runLoopExited` escape (`success == false`). |
 | `stop()` | not `Stopped`/`Reset` | Drains 5s if `Running`, flips `_running`, joins the thread, closes fds -> `Stopped`. |
 | `reset()` | `Stopped` | Clears all timer maps/heap and `_nextId`; resets stats -> `Reset`. |
