@@ -2236,8 +2236,9 @@ TEST_CASE("read-disabled TLS session detects peer FIN via EPOLLRDHUP",
 
 // Forward-regression guard (tracker 2026-09-11-19 T2): arming EPOLLRDHUP for
 // read-ENABLED sessions too must NOT truncate inbound data when a payload and the
-// peer FIN co-arrive in one epoll cycle. readAvail drains to recv()==0 EOF and
-// closes BEFORE the RDHUP branch is reachable, so the payload survives. NOTE: this
+// peer FIN co-arrive in one epoll cycle. readAvail reads this small payload to the
+// recv()==0 EOF and closes BEFORE the RDHUP branch is reachable, so the payload
+// survives (more data than the read limit: RT-T2 in iora_test_tcp_engine.cpp). NOTE: this
 // passes on BOTH patched and unpatched code (it exercises the pre-existing EOF
 // path, not the new RDHUP branch); it guards a FUTURE reordering, and is not part
 // of the mutation-verified fix gate.

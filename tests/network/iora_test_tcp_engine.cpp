@@ -4,11 +4,19 @@
 #include "iora_test_net_utils.hpp"
 #include "network/tcp_connect_test_fixtures.hpp"
 #include "network/tcp_engine_test_access.hpp"
+#include "network/tls_test_support.hpp"
 #include "test_helpers.hpp"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
+#include <functional>
+#include <linux/sockios.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <cstdio>
 #include <map>
@@ -27,6 +35,21 @@ using TransportError = iora::network::TransportError;
 using TlsMode = iora::network::TlsMode;
 using SessionId = iora::network::SessionId;
 using ListenerId = iora::network::ListenerId;
+
+// The bare OpenSSL clients in this file write on the main thread, where the engine does not
+// block SIGPIPE.
+namespace
+{
+struct SigpipeIgnoreListener : Catch::TestEventListenerBase
+{
+  using TestEventListenerBase::TestEventListenerBase;
+  void testRunStarting(Catch::TestRunInfo const &) override
+  {
+    testnet::ignoreSigpipeForTestProcess();
+  }
+};
+} // namespace
+CATCH_REGISTER_LISTENER(SigpipeIgnoreListener)
 
 namespace
 {
@@ -1667,4 +1690,426 @@ TEST_CASE("TLS read-half-close drops the pending response (close_notify + bare-F
   CHECK(server.lastCloseCode.load() == expectedCode);
   // ...and no echo came back: the response was dropped by the close.
   CHECK(got.find("PING") == std::string::npos);
+}
+
+// ── Read limit per wake (architecture/iora/engine_read_budget_tcp.json, RT-T1 to RT-T3) ─────
+
+namespace
+{
+/// The client side: a raw socket or bare OpenSSL (TLS 1.3), never the engine under test.
+/// One thread at a time uses it.
+struct ReadLimitPeer
+{
+  testtls::BareTlsClient tls{TLS1_3_VERSION, nullptr};
+  testnet::ScopedFd raw;
+  bool useTls{false};
+  std::size_t sent{0};
+
+  bool connect(std::uint16_t port, bool withTls)
+  {
+    useTls = withTls;
+    if (useTls)
+    {
+      if (tls.connect(port) != 1)
+      {
+        return false;
+      }
+    }
+    else
+    {
+      raw = testnet::ScopedFd(testnet::connectLoopbackTcp(port, 5));
+      // As in BareTlsClient: a write that the engine never reads ends after 5 s.
+      timeval tv{};
+      tv.tv_sec = 5;
+      ::setsockopt(raw.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    // Without it the kernel holds small writes back (Nagle), and an endless stream pauses.
+    int one = 1;
+    return ::setsockopt(fd(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
+  }
+
+  int fd() const { return useTls ? tls.fd.get() : raw.get(); }
+
+  /// Write the next \p n bytes of the pattern (one TLS record per 16,384 bytes).
+  bool write(std::size_t n)
+  {
+    const std::string payload = tcptest::patternPayload(sent, n);
+    sent += n;
+    if (useTls)
+    {
+      return tls.write(payload) == static_cast<int>(n);
+    }
+    std::size_t off = 0;
+    while (off < n)
+    {
+      const ssize_t w = ::send(raw.get(), payload.data() + off, n - off, MSG_NOSIGNAL);
+      if (w <= 0)
+      {
+        return false;
+      }
+      off += static_cast<std::size_t>(w);
+    }
+    return true;
+  }
+
+  /// End the sending side and keep the socket open.
+  bool finish()
+  {
+    if (useTls && ::SSL_shutdown(tls.ssl.get()) < 0)
+    {
+      return false;
+    }
+    return ::shutdown(fd(), SHUT_WR) == 0;
+  }
+};
+
+/// An engine with a listener, and one watched connection (the first accepted). Members are
+/// declared in this order: the peers and all shared values, then the engine. The destructor
+/// ends the waits and the stream first, so a failing test also ends.
+struct ReadLimitRig
+{
+  ReadLimitPeer peer;
+  ReadLimitPeer other;
+
+  std::atomic<SessionId> watched{0};
+  std::atomic<std::size_t> bytes{0};
+  std::atomic<std::size_t> otherBytes{0};
+  std::atomic<bool> inOrder{true};
+  std::atomic<bool> dataAfterClose{false};
+  std::atomic<int> connects{0};
+  std::atomic<int> closes{0};
+  std::atomic<int> closeCode{0};
+
+  std::atomic<bool> lastWriteDone{false};
+  std::atomic<bool> stream{false};
+  std::atomic<bool> peerWriteFailed{false};
+  std::atomic<bool> waitFailed{false};
+  std::atomic<bool> ending{false};
+  std::function<void()> onFirstData;
+
+  std::atomic<bool> holdNextRead{false};
+  std::atomic<int> connectsAtHold{-1};
+
+  std::atomic<bool> stopped{false};
+  std::thread stopper;
+  std::uint16_t port{0};
+  std::unique_ptr<TcpEngine> tx;
+
+  ~ReadLimitRig()
+  {
+    ending = true;
+    stream = false;
+    if (stopper.joinable())
+    {
+      stopper.join();
+    }
+  }
+
+  void start(TransportConfig cfg, bool useTls, const testtls::TestPki::Leaf &leaf,
+             bool holdHandshake = false)
+  {
+    if (useTls)
+    {
+      cfg.serverTls = testtls::makeMtlsServerConfig(leaf, "", false).serverTls;
+    }
+    tx = std::make_unique<TcpEngine>(cfg);
+
+    iora::network::detail::EngineBase::Callbacks cbs{};
+    cbs.onAccept = [this](SessionId sid, const TransportAddress &)
+    {
+      SessionId none = 0;
+      watched.compare_exchange_strong(none, sid);
+    };
+    cbs.onConnect = [this](SessionId, const TransportAddress &) { connects++; };
+    cbs.onData = [this](SessionId sid, iora::core::BufferView data,
+                        std::chrono::steady_clock::time_point) { onData(sid, data); };
+    cbs.onClose = [this](SessionId sid, const TransportErrorInfo &info)
+    {
+      if (sid == watched)
+      {
+        closeCode = static_cast<int>(info.code);
+        closes++;
+      }
+    };
+    tx->setCallbacks(cbs);
+    if (holdHandshake)
+    {
+      iora::network::TcpEngineTestAccess::setSessionEventFilterHook(
+        *tx, [this](SessionId, std::uint32_t events) { return holdHandshakeEnd(events); });
+    }
+    REQUIRE(tx->start().isOk());
+    port = testnet::getFreePortTCP();
+    REQUIRE(tx->addListener("127.0.0.1", port, useTls ? TlsMode::Server : TlsMode::None).isOk());
+  }
+
+  /// Connect the peer. With \p firstByte the engine sends one byte and the peer reads it: the
+  /// TLS handshake of the engine is then finished before the peer writes.
+  void connectWatched(bool useTls, bool firstByte)
+  {
+    REQUIRE(peer.connect(port, useTls));
+    REQUIRE(tcptest::waitFor([this] { return watched != 0; }));
+    if (useTls && firstByte)
+    {
+      REQUIRE(tx->send(watched, "o", 1));
+      REQUIRE(peer.tls.readExact(1) == "o");
+    }
+  }
+
+  bool postToIo(std::function<void()> fn)
+  {
+    iora::network::detail::EngineBase &base = *tx;
+    return base.runOnIoThread(std::move(fn));
+  }
+
+  /// OpenSSL calls it on the main thread, inside SSL_connect, before the peer sends its last
+  /// handshake message. The I/O thread runs the command only after the event in which the
+  /// engine sent its certificate. So the next event with EPOLLIN ends the handshake.
+  static int holdPeerFinished(X509_STORE_CTX *, void *arg)
+  {
+    auto *rig = static_cast<ReadLimitRig *>(arg);
+    if (!rig->postToIo([rig] { rig->holdNextRead = true; }) ||
+        !tcptest::waitFor([rig] { return rig->holdNextRead.load(); }, 5000ms))
+    {
+      rig->waitFailed = true;
+    }
+    return 1;
+  }
+
+  bool newDataArrives()
+  {
+    const std::size_t before = bytes;
+    return tcptest::waitFor([&] { return bytes > before; }, 2000ms);
+  }
+
+private:
+  /// I/O thread: wait until the peer has made its last write and the kernel has confirmed
+  /// all of it. SIOCOUTQ alone is not enough, it can also be 0 between two writes.
+  void waitForPeer()
+  {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!ending)
+    {
+      int unconfirmed = -1;
+      if (lastWriteDone && ::ioctl(peer.fd(), SIOCOUTQ, &unconfirmed) == 0 && unconfirmed == 0)
+      {
+        return;
+      }
+      if (std::chrono::steady_clock::now() > deadline)
+      {
+        waitFailed = true;
+        return;
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+
+  void onData(SessionId sid, iora::core::BufferView data)
+  {
+    if (sid != watched)
+    {
+      otherBytes += data.size();
+      return;
+    }
+    if (closes != 0)
+    {
+      dataAfterClose = true;
+    }
+    const std::size_t offset = bytes;
+    if (offset == 0)
+    {
+      waitForPeer();
+      if (onFirstData)
+      {
+        onFirstData();
+      }
+    }
+    const auto *p = reinterpret_cast<const std::uint8_t *>(data.data());
+    for (std::size_t i = 0; i < data.size(); ++i)
+    {
+      if (p[i] != tcptest::patternByte(offset + i))
+      {
+        inOrder = false;
+        break;
+      }
+    }
+    if (stream && lastWriteDone && !peer.write(data.size()))
+    {
+      peerWriteFailed = true;
+    }
+    bytes += data.size();
+  }
+
+  /// The event with EPOLLIN after holdPeerFinished carries the end of the TLS handshake. Hold
+  /// it until the peer has written everything and ended its side. EPOLLRDHUP is true by then, but the
+  /// event can be older than that, so add it.
+  std::uint32_t holdHandshakeEnd(std::uint32_t events)
+  {
+    if ((events & EPOLLIN) == 0 || !holdNextRead.exchange(false))
+    {
+      return events;
+    }
+    connectsAtHold = connects.load();
+    waitForPeer();
+    return events | EPOLLRDHUP;
+  }
+};
+} // namespace
+
+TEST_CASE("RT-T1 endless data on one connection does not hold the I/O thread",
+          "[tcp][read_limit][rt_t1]")
+{
+  // "Endless": onData writes as many bytes on the peer socket as it got. 8 x 4 KB are on the
+  // way and one read takes at most 4 KB, so 7 pieces still wait at the next read.
+  struct Variant
+  {
+    const char *name;
+    bool tls;
+    bool batching;
+  };
+  const Variant v = GENERATE(Variant{"TCP", false, false}, Variant{"TLS", true, false},
+                             Variant{"TCP, batches of 1", false, true});
+  CAPTURE(v.name);
+
+  testtls::TestPki pki;
+  const auto leaf = pki.leaf("server", {"DNS:localhost"});
+  TransportConfig cfg{};
+  cfg.ioReadChunk = 4096;
+  cfg.gcInterval = std::chrono::seconds(1);
+  cfg.batching.enabled = v.batching;
+  cfg.batching.maxBatchSize = v.batching ? 1 : cfg.batching.maxBatchSize;
+
+  ReadLimitRig rig;
+  rig.start(cfg, v.tls, *leaf);
+  rig.connectWatched(v.tls, true);
+  REQUIRE(rig.other.connect(rig.port, v.tls));
+
+  rig.stream = true;
+  for (int i = 0; i < 8; ++i)
+  {
+    REQUIRE(rig.peer.write(4096));
+  }
+  rig.lastWriteDone = true;
+
+  CHECK(rig.newDataArrives());
+  auto ran = std::make_shared<std::atomic<bool>>(false);
+  REQUIRE(rig.postToIo([ran] { *ran = true; }));
+  CHECK(tcptest::waitFor([&] { return ran->load(); }, 2000ms));
+
+  CHECK(rig.newDataArrives());
+  CHECK(rig.other.write(1));
+  CHECK(tcptest::waitFor([&] { return rig.otherBytes.load() == 1; }, 2000ms));
+
+  CHECK(rig.newDataArrives());
+  const std::uint64_t gcRuns = rig.tx->getStats().gcRuns;
+  CHECK(tcptest::waitFor([&] { return rig.tx->getStats().gcRuns > gcRuns; }, 2000ms));
+
+  CHECK(rig.newDataArrives());
+  rig.stopper = std::thread(
+    [&rig]
+    {
+      rig.tx->stop();
+      rig.stopped = true;
+    });
+  CHECK(tcptest::waitFor([&] { return rig.stopped.load(); }, 2000ms));
+
+  CHECK(rig.inOrder.load());
+  CHECK_FALSE(rig.waitFailed.load());
+  CHECK_FALSE(rig.peerWriteFailed.load());
+}
+
+TEST_CASE("RT-T2 a peer that sends much data and then closes loses nothing",
+          "[tcp][read_limit][rt_t2]")
+{
+  // A group is what one call of readAvail delivers. There are always three. TCP: the first read returns 1 to 16,384 bytes, all later
+  // reads are full, because the first callback waits for the peer. Group 1 has 65,536 to
+  // 81,919 bytes, group 2 has 65,536, and 12,545 to 28,928 bytes stay for group 3. TLS: one
+  // record of 16,384 bytes per read, so 65,536 + 65,536 + 28,928.
+  constexpr std::size_t kTotal = 160000;
+  testtls::TestPki pki;
+  const auto leaf = pki.leaf("server", {"DNS:localhost"});
+  TransportConfig cfg{};
+  cfg.ioReadChunk = 16384;
+  cfg.soRcvBuf = 262144;
+
+  SECTION("after the connection is open")
+  {
+    const bool useTls = GENERATE(false, true);
+    cfg.useEdgeTriggered = GENERATE(true, false);
+    CAPTURE(useTls, cfg.useEdgeTriggered);
+
+    std::atomic<std::size_t> bytesAtCommand{kTotal};
+    ReadLimitRig rig;
+    rig.onFirstData = [&rig, &bytesAtCommand]
+    { rig.postToIo([&rig, &bytesAtCommand] { bytesAtCommand = rig.bytes.load(); }); };
+    rig.start(cfg, useTls, *leaf);
+    rig.connectWatched(useTls, true);
+
+    REQUIRE(rig.peer.write(kTotal));
+    REQUIRE(rig.peer.finish());
+    rig.lastWriteDone = true;
+
+    CHECK(tcptest::waitFor([&] { return rig.closes.load() != 0; }, 5000ms));
+    CHECK(rig.bytes.load() == kTotal);
+    CHECK(rig.inOrder.load());
+    CHECK_FALSE(rig.dataAfterClose.load());
+    CHECK(rig.closeCode.load() == static_cast<int>(TransportError::PeerClosed));
+    // The read was cut: a command queued by the first callback ran before the last byte.
+    CHECK(bytesAtCommand.load() < kTotal);
+    CHECK_FALSE(rig.waitFailed.load());
+  }
+
+  SECTION("in the event that ends the TLS handshake")
+  {
+    // That event reads groups 1 and 2 (driveHandshake, then onSession) and must not close.
+    ReadLimitRig rig;
+    rig.start(cfg, true, *leaf, true);
+    ::SSL_CTX_set_cert_verify_callback(rig.peer.tls.ctx.get(), &ReadLimitRig::holdPeerFinished,
+                                       &rig);
+    rig.connectWatched(true, false);
+
+    REQUIRE(rig.peer.write(kTotal));
+    REQUIRE(rig.peer.finish());
+    rig.lastWriteDone = true;
+
+    CHECK(tcptest::waitFor([&] { return rig.closes.load() != 0; }, 5000ms));
+    CHECK(rig.connectsAtHold.load() == 0);
+    CHECK(rig.connects.load() == 1);
+    CHECK(rig.bytes.load() == kTotal);
+    CHECK(rig.inOrder.load());
+    CHECK_FALSE(rig.dataAfterClose.load());
+    CHECK(rig.closeCode.load() == static_cast<int>(TransportError::PeerClosed));
+    CHECK_FALSE(rig.waitFailed.load());
+  }
+}
+
+TEST_CASE("RT-T3 the read limit leaves no decrypted bytes inside OpenSSL",
+          "[tcp][tls][read_limit][rt_t3]")
+{
+  // Reads: 4,096 and 3,904 bytes, then four reads of 4,096 per record. The limit (65,536) is
+  // reached at 69,440 bytes, while 4,096 bytes are still inside OpenSSL. epoll gives no event
+  // for them, and the peer stays silent.
+  constexpr std::size_t kTotal = 8000 + 4 * 16384;
+  testtls::TestPki pki;
+  const auto leaf = pki.leaf("server", {"DNS:localhost"});
+  TransportConfig cfg{};
+  cfg.ioReadChunk = 4096;
+  cfg.soRcvBuf = 262144;
+  REQUIRE(cfg.useEdgeTriggered);
+
+  ReadLimitRig rig;
+  rig.start(cfg, true, *leaf);
+  rig.connectWatched(true, true);
+
+  REQUIRE(rig.peer.write(8000));
+  for (int i = 0; i < 4; ++i)
+  {
+    REQUIRE(rig.peer.write(16384));
+  }
+  rig.lastWriteDone = true;
+
+  CHECK(tcptest::waitFor([&] { return rig.bytes.load() >= kTotal; }, 3000ms));
+  CHECK(rig.bytes.load() == kTotal);
+  CHECK(rig.inOrder.load());
+  CHECK(rig.closes.load() == 0);
+  CHECK_FALSE(rig.waitFailed.load());
 }

@@ -1603,6 +1603,10 @@ private:
 
   static constexpr std::chrono::milliseconds TIMER_CLOSE_RETRY_DELAY{10};
 
+  /// Bytes that readAvail delivers from one connection before it lets the others run. The
+  /// last read can pass it.
+  static constexpr std::size_t MAX_READ_BYTES_PER_WAKE = 65536;
+
   /// \brief TimerService thread: enqueue a timer-originated close. A failed
   /// enqueue while the command queue is still OPEN (a transient exception, e.g.
   /// bad_alloc) reschedules a short retry so the timeout is never silently lost;
@@ -3139,10 +3143,11 @@ private:
       return;
     }
 
+    bool readCut = false;
     if (events & EPOLLIN)
     {
       SessionId sid = s->id;
-      readAvail(s);
+      readCut = readAvail(s);
       // readAvail may have called closeNow, freeing s. Re-lookup before
       // touching s again.
       auto it = _sessions.find(sid);
@@ -3152,17 +3157,15 @@ private:
       }
       s = it->second.get();
     }
-    // Peer half-close (FIN) — the sole disconnect signal for a read-DISABLED
-    // (write-only, e.g. SSE) session, whose EPOLLIN is withheld so the EOF-read
-    // path above never runs for it (tracker 2026-09-11-19). This branch MUST come
-    // AFTER the EPOLLIN drain + re-lookup: a read-ENABLED peer FIN co-delivers
-    // EPOLLIN, so readAvail fully drains the inbound bytes and closes on recv()==0
-    // (freeing s -> the re-lookup returns above) BEFORE this branch is reached —
-    // so no inbound data is truncated, and this branch is effectively
-    // read-disabled-only. It MUST return immediately after closeNow: closeNow
-    // erases + frees the Session, so falling through to the EPOLLOUT/writePending
-    // block below would dereference freed memory (use-after-free).
-    if (events & EPOLLRDHUP)
+    // Peer half-close (FIN): the sole disconnect signal for a read-DISABLED session
+    // (write-only, e.g. SSE), whose EPOLLIN is withheld (tracker 2026-09-11-19). This branch
+    // MUST come AFTER the read: for a read-ENABLED session the FIN co-delivers EPOLLIN, and
+    // readAvail usually closes at the end of the data (the re-lookup returns above). After a
+    // cut (readCut) data still waits: closing here would lose it, and a later read closes.
+    // This branch also closes a TLS session whose SSL_read ended with "want write": without
+    // that, EPOLLRDHUP would come again at once, in a busy loop. It MUST return right after
+    // closeNow, which frees the Session: the EPOLLOUT block below would use freed memory.
+    if ((events & EPOLLRDHUP) && !readCut)
     {
       closeNow(s, TransportError::PeerClosed, "Connection closed by peer (EPOLLRDHUP)",
                eventCloseErrno(s), 0);
@@ -3266,6 +3269,8 @@ private:
       // BUGFIX: Immediately check for pending data after TLS handshake
       // completion This fixes edge-triggered epoll missing initial data from
       // server
+      // The result is not needed: a handshake always has EPOLLIN armed, so EPOLLRDHUP comes
+      // together with EPOLLIN, and onSession reads again and uses that result.
       readAvail(s);
 
       return true;
@@ -3519,8 +3524,15 @@ private:
     }
   }
 
-  void readAvail(Session *s)
+  /// \brief Read and deliver what has arrived, up to about MAX_READ_BYTES_PER_WAKE bytes, so
+  /// that one busy connection cannot hold the I/O thread
+  /// (architecture/iora/engine_read_budget_tcp.json). Returns true if it stopped at the limit
+  /// ("cut"): the connection is armed again and data may still wait, so the caller must not
+  /// close on EPOLLRDHUP. It does not stop while OpenSSL holds decrypted bytes, because epoll
+  /// gives no event for them. Returns false otherwise; the session may then be closed and freed.
+  bool readAvail(Session *s)
   {
+    std::size_t delivered = 0;
     std::vector<std::uint8_t> buf(_config.ioReadChunk);
     for (;;)
     {
@@ -3531,7 +3543,7 @@ private:
         if (!beforeSslRead(s->id))
         {
           closeNow(s, TransportError::TLSIO, getInjectedErrorMessage(), 0, getInjectedSslError());
-          return;
+          return false;
         }
 
         // Clear the per-thread OpenSSL error queue before the op (after the B6 hook) so
@@ -3555,10 +3567,10 @@ private:
           if (ge == SSL_ERROR_ZERO_RETURN)
           {
             closeNow(s, TransportError::PeerClosed, "TLS peer closed", 0, 0);
-            return;
+            return false;
           }
           closeTlsIo(s, ge, readErrno);
-          return;
+          return false;
         }
       }
       else
@@ -3574,19 +3586,27 @@ private:
             break;
           }
           closeNow(s, TransportError::Socket, iora::core::errnoMessage(recvErrno), recvErrno, 0);
-          return;
+          return false;
         }
         if (n == 0)
         {
           core::Logger::debug("Transport: recv() returned 0 for session " + std::to_string(s->id) +
                               " - peer closed connection");
           closeNow(s, TransportError::PeerClosed, "peer closed", 0, 0);
-          return;
+          return false;
         }
       }
 
       deliverChunk(s, buf.data(), n);
+      delivered += static_cast<std::size_t>(n);
+      if (delivered >= MAX_READ_BYTES_PER_WAKE &&
+          (s->ssl == nullptr || ::SSL_pending(s->ssl) == 0))
+      {
+        updateInterest(s);
+        return true;
+      }
     }
+    return false;
   }
 
   void writePending(Session *s)
@@ -3692,8 +3712,9 @@ private:
     // 2026-09-11-19). A read-disabled (write-only, e.g. SSE) session withholds
     // EPOLLIN, so EPOLLRDHUP is its ONLY peer-FIN signal; without it a graceful
     // client close is invisible to epoll and the disconnect observer never fires.
-    // Harmless for read-enabled sessions: their FIN co-delivers EPOLLIN and is
-    // drained+closed via readAvail's EOF path before the RDHUP branch is reached.
+    // Harmless for read-enabled sessions: their FIN co-delivers EPOLLIN. readAvail
+    // closes at the end of the data, and onSession does not close on EPOLLRDHUP
+    // when readAvail stopped at its limit.
     ev |= EPOLLRDHUP;
     // C5 read-gate (braced per R-FMT-5, CF-L4). CF-M2: during the TLS handshake
     // force EPOLLIN regardless of readEnabled — handshake reads

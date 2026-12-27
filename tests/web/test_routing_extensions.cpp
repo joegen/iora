@@ -134,7 +134,7 @@ public:
     std::size_t off = 0;
     while (off < bytes.size())
     {
-      ssize_t n = ::send(_fd, bytes.data() + off, bytes.size() - off, 0);
+      ssize_t n = ::send(_fd, bytes.data() + off, bytes.size() - off, MSG_NOSIGNAL);
       if (n <= 0)
       {
         break;
