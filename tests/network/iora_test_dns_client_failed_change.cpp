@@ -17,17 +17,15 @@
 
 #include "MockDnsServer.hpp"
 #include "iora_test_net_utils.hpp"
+#include "network/tcp_connect_test_fixtures.hpp"
 #include <iora/network/dns_client.hpp>
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <filesystem>
 #include <future>
-#include <iterator>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace iora::network;
@@ -131,12 +129,6 @@ template <typename Change> std::string errorOf(Change change)
   return NO_ERROR;
 }
 
-std::ptrdiff_t openDescriptors()
-{
-  return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
-                       std::filesystem::directory_iterator{});
-}
-
 /// Stands first in each row. After a good change the old transport goes on for about 10 s.
 /// The destructor waits for its end, so it closes no descriptor during a limit of the next
 /// row, and the sanitizers see how it ends.
@@ -145,25 +137,26 @@ class OldTransportsEnd
 public:
   OldTransportsEnd()
   {
-    LocalDns server(ANSWER_A);
-    DnsClient(dnsConfig({server.address()}, true)).resolveA(HOST);
+    {
+      LocalDns server(ANSWER_A);
+      DnsClient(dnsConfig({server.address()}, true)).resolveA(HOST);
+    }
+    // What the process opens once is open now.
+    _before = tcptest::countOpenFds();
   }
 
   ~OldTransportsEnd()
   {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (openDescriptors() > _before && std::chrono::steady_clock::now() < deadline)
-    {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    CHECK(openDescriptors() <= _before);
+    tcptest::waitFor([this] { return tcptest::countOpenFds() <= _before; },
+                     std::chrono::seconds(20));
+    CHECK(tcptest::countOpenFds() <= _before);
   }
 
   OldTransportsEnd(const OldTransportsEnd &) = delete;
   OldTransportsEnd &operator=(const OldTransportsEnd &) = delete;
 
 private:
-  std::ptrdiff_t _before{openDescriptors()};
+  std::size_t _before{0};
 };
 
 } // namespace
@@ -263,7 +256,7 @@ TEST_CASE("DC-T3 an empty list of DNS servers is refused and changes nothing",
 
   client.stop();
   CHECK(errorOf([&] { client.setDnsServers(none); }) == TRANSPORT_ERROR);
-  CHECK(ask(client).find(NOT_RUNNING) != std::string::npos);
+  CHECK_THAT(ask(client), Catch::Contains(NOT_RUNNING));
   CHECK(client.start());
   CHECK(ask(client) == ANSWER_A);
   client.addDnsServer(b.address());
