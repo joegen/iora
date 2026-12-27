@@ -23,6 +23,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace iora
@@ -816,45 +817,52 @@ public:
   /// \brief Update DNS configuration
   /// \param config New configuration
   /// \note This will recreate transport and resolver with new settings
+  /// \note If this throws, the client is unchanged.
   void updateConfig(const dns::DnsConfig &config)
   {
-    _config = config;
-    initialize(); // Reinitialize with new config
+    // The new client is complete and runs, or its constructor throws and this one is untouched.
+    *this = DnsClient(config);
   }
 
   /// \brief Set DNS servers (replaces all existing servers)
   /// \param servers List of DNS server addresses (e.g., {"8.8.8.8", "1.1.1.1:53", "2001:4860:4860::8888"})
   /// \note Servers without explicit port use default port 53. IPv6 addresses supported.
+  /// \note If this throws, the client is unchanged.
   void setDnsServers(const std::vector<std::string> &servers)
   {
-    _config.setServers(servers);
-    initialize(); // Reinitialize with new servers
+    dns::DnsConfig config = _config;
+    config.setServers(servers);
+    updateConfig(config);
   }
 
   /// \brief Add DNS server to configuration
   /// \param server DNS server in "address" or "address:port" format
+  /// \note If this throws, the client is unchanged.
   void addDnsServer(const std::string &server)
   {
     // Parse server string to DnsServer structure
     dns::DnsServer dnsServer = dns::DnsServer::fromString(server);
 
     // Check if server already exists
-    auto &servers = _config.servers;
+    dns::DnsConfig config = _config;
+    auto &servers = config.servers;
     if (std::find(servers.begin(), servers.end(), dnsServer) == servers.end())
     {
       servers.push_back(dnsServer);
-      initialize(); // Reinitialize with new servers
+      updateConfig(config);
     }
   }
 
   /// \brief Remove DNS server from configuration
   /// \param server DNS server in "address" or "address:port" format to remove
+  /// \note If this throws, the client is unchanged.
   void removeDnsServer(const std::string &server)
   {
     // Parse server string to DnsServer structure
     dns::DnsServer dnsServer = dns::DnsServer::fromString(server);
 
-    auto &servers = _config.servers;
+    dns::DnsConfig config = _config;
+    auto &servers = config.servers;
     servers.erase(std::remove(servers.begin(), servers.end(), dnsServer), servers.end());
 
     if (servers.empty())
@@ -863,7 +871,7 @@ public:
       servers = {dns::DnsServer("8.8.8.8", 53), dns::DnsServer("1.1.1.1", 53)};
     }
 
-    initialize(); // Reinitialize with updated servers
+    updateConfig(config);
   }
 
   /// \brief Get list of configured DNS servers
@@ -915,6 +923,8 @@ public:
   }
 
 private:
+  // The move assignment goes in this order. _resolver stays last: the old one can end the old
+  // transport, and a DNS callback that runs then must find the complete new client.
   dns::DnsConfig _config;                                   ///< DNS configuration
   std::shared_ptr<dns::DnsTransport> _transport;            ///< DNS transport layer
   std::shared_ptr<dns::DnsCache> _cache;                    ///< DNS cache (optional)
@@ -1173,6 +1183,9 @@ private:
       });
   }
 };
+
+static_assert(std::is_nothrow_move_assignable_v<DnsClient>,
+              "a change of the configuration replaces all members or none");
 
 // =============================================================================
 // ASYNC API IMPLEMENTATIONS
