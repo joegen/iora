@@ -5,12 +5,17 @@
 #include "iora_test_net_utils.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 using namespace std::chrono_literals;
 using UdpEngine = iora::network::UdpEngine;
@@ -4278,4 +4283,254 @@ TEST_CASE("UDP dual-stack :: inbound then via to the presented bare host share o
   auto n = ::recv(peer.get(), buf, sizeof(buf), 0);
   REQUIRE(n == 2);
   f.tx.stop();
+}
+
+// ── Read limit per wake (architecture/iora/engine_read_budget.json, RB-T1 to RB-T3) ─────────
+
+namespace
+{
+/// An engine that is read through one raw sender socket: over listener A (and B), or over a
+/// connected client session. The destructor ends the waits and the stream first, so a failing
+/// test also ends; the engine is declared last.
+struct UdpReadLimitRig
+{
+  testnet::ScopedFd sender;
+  sockaddr_in target{};
+  sockaddr_in targetB{};
+
+  std::atomic<std::size_t> count{0};
+  std::atomic<bool> stream{false};
+  std::atomic<bool> allQueued{false};
+  std::atomic<bool> connected{false};
+  std::atomic<bool> closed{false};
+  std::atomic<bool> sendFailed{false};
+  std::atomic<bool> waitFailed{false};
+  bool keepPayloads{false};
+  std::mutex m;
+  std::vector<std::string> payloads;
+
+  std::atomic<bool> stopped{false};
+  std::thread stopper;
+  std::unique_ptr<UdpEngine> tx;
+
+  ~UdpReadLimitRig()
+  {
+    allQueued = true;
+    stream = false;
+    if (stopper.joinable())
+    {
+      stopper.join();
+    }
+  }
+
+  /// \p keep: store the payloads, and hold the first callback until everything is queued.
+  void start(const TransportConfig &cfg, bool client, bool keep)
+  {
+    keepPayloads = keep;
+    tx = std::make_unique<UdpEngine>(cfg);
+    iora::network::detail::EngineBase::Callbacks cbs{};
+    cbs.onConnect = [this](SessionId, const TransportAddress &) { connected = true; };
+    cbs.onClose = [this](SessionId, const TransportErrorInfo &) { closed = true; };
+    cbs.onData = [this](SessionId, iora::core::BufferView data,
+                        std::chrono::steady_clock::time_point) { onData(data); };
+    tx->setCallbacks(cbs);
+    REQUIRE(tx->start().isOk());
+
+    std::uint16_t senderPort = 0;
+    if (client)
+    {
+      sender = testnet::bindLoopbackV4Ephemeral(SOCK_DGRAM, senderPort);
+      auto r = tx->connect("127.0.0.1", senderPort, TlsMode::None);
+      REQUIRE(r.isOk());
+      REQUIRE(iora::test::waitFor([this] { return connected.load(); }, 2000ms));
+      target = loopback(tx->getLocalAddress(r.value()).port);
+      return;
+    }
+    target = loopback(listen());
+    targetB = loopback(listen());
+    // After the listeners: the port probe in listen() could return the port of the sender,
+    // because both set SO_REUSEADDR.
+    sender = testnet::bindLoopbackV4Ephemeral(SOCK_DGRAM, senderPort);
+  }
+
+  bool send(const std::string &payload, const sockaddr_in &to)
+  {
+    return ::sendto(sender.get(), payload.data(), payload.size(), 0,
+                    reinterpret_cast<const sockaddr *>(&to),
+                    sizeof(to)) == static_cast<ssize_t>(payload.size());
+  }
+
+  bool newDataArrives()
+  {
+    const std::size_t before = count;
+    return iora::test::waitFor([&] { return count.load() > before; }, 2000ms);
+  }
+
+  std::vector<std::string> received()
+  {
+    std::lock_guard<std::mutex> lk(m);
+    return payloads;
+  }
+
+private:
+  static sockaddr_in loopback(std::uint16_t port)
+  {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(port);
+    return a;
+  }
+
+  std::uint16_t listen()
+  {
+    const std::uint16_t port = testnet::getFreePortUDP();
+    REQUIRE(tx->addListener("127.0.0.1", port, TlsMode::None).isOk());
+    return port;
+  }
+
+  /// I/O thread: wait until the main thread has sent everything.
+  void waitForSender()
+  {
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!allQueued)
+    {
+      if (std::chrono::steady_clock::now() > deadline)
+      {
+        waitFailed = true;
+        return;
+      }
+      std::this_thread::sleep_for(1ms);
+    }
+    // sendto can return a moment before the loopback device has queued the datagram.
+    std::this_thread::sleep_for(20ms);
+  }
+
+  void onData(iora::core::BufferView data)
+  {
+    if (keepPayloads)
+    {
+      if (count == 0)
+      {
+        waitForSender();
+      }
+      std::lock_guard<std::mutex> lk(m);
+      payloads.emplace_back(reinterpret_cast<const char *>(data.data()), data.size());
+    }
+    if (stream && !send("x", target))
+    {
+      sendFailed = true;
+    }
+    count++;
+  }
+};
+} // namespace
+
+TEST_CASE("RB-T1 endless datagrams on one socket do not hold the I/O thread",
+          "[udp][read_limit][rb_t1]")
+{
+  // "Endless": onData sends one new datagram for each one it gets, with 8 on the way.
+  struct Variant
+  {
+    const char *name;
+    bool client;
+    bool batching;
+  };
+  const Variant v = GENERATE(Variant{"listener", false, false}, Variant{"client", true, false},
+                             Variant{"listener, batches of 1", false, true});
+  CAPTURE(v.name);
+
+  TransportConfig cfg{};
+  cfg.gcInterval = std::chrono::seconds(1);
+  cfg.batching.enabled = v.batching;
+  cfg.batching.maxBatchSize = 1;
+
+  UdpReadLimitRig rig;
+  rig.start(cfg, v.client, false);
+  rig.stream = true;
+  for (int i = 0; i < 8; ++i)
+  {
+    REQUIRE(rig.send("x", rig.target));
+  }
+
+  CHECK(rig.newDataArrives());
+  auto ran = std::make_shared<std::atomic<bool>>(false);
+  iora::network::detail::EngineBase &base = *rig.tx;
+  REQUIRE(base.runOnIoThread([ran] { *ran = true; }));
+  CHECK(iora::test::waitFor([&] { return ran->load(); }, 2000ms));
+
+  CHECK(rig.newDataArrives());
+  const std::uint64_t gcRuns = rig.tx->getStats().gcRuns;
+  CHECK(iora::test::waitFor([&] { return rig.tx->getStats().gcRuns > gcRuns; }, 2000ms));
+
+  CHECK(rig.newDataArrives());
+  rig.stopper = std::thread(
+    [&rig]
+    {
+      rig.tx->stop();
+      rig.stopped = true;
+    });
+  CHECK(iora::test::waitFor([&] { return rig.stopped.load(); }, 2000ms));
+  CHECK_FALSE(rig.sendFailed.load());
+}
+
+TEST_CASE("RB-T2 the read limit leaves no datagram behind", "[udp][read_limit][rb_t2]")
+{
+  const bool client = GENERATE(false, true);
+  TransportConfig cfg{};
+  cfg.useEdgeTriggered = GENERATE(true, false);
+  CAPTURE(client, cfg.useEdgeTriggered);
+
+  UdpReadLimitRig rig;
+  rig.start(cfg, client, true);
+
+  std::vector<std::string> expected;
+  for (int i = 0; i < 100; ++i)
+  {
+    expected.push_back("A" + std::to_string(i));
+    REQUIRE(rig.send(expected.back(), rig.target));
+    if (i == 0 && !client)
+    {
+      // Not at the end: a late delivery by the kernel would look like unfair service.
+      REQUIRE(rig.send("B", rig.targetB));
+    }
+  }
+  rig.allQueued = true;
+
+  const std::size_t total = client ? 100 : 101;
+  CHECK(iora::test::waitFor([&] { return rig.count.load() >= total; }, 3000ms));
+  CHECK_FALSE(rig.waitFailed.load());
+
+  std::vector<std::string> got = rig.received();
+  CHECK(got.size() == total);
+  if (!client)
+  {
+    const auto b = std::find(got.begin(), got.end(), "B");
+    REQUIRE(b != got.end());
+    CHECK(b != got.end() - 1); // listener B was served before A was empty
+    got.erase(b);
+  }
+  CHECK(got == expected);
+}
+
+TEST_CASE("RB-T3 datagrams behind an empty one are read on a client session",
+          "[udp][read_limit][rb_t3]")
+{
+  TransportConfig cfg{};
+  REQUIRE(cfg.useEdgeTriggered);
+  UdpReadLimitRig rig;
+  rig.start(cfg, true, true);
+
+  // Two empty ones: the queueing itself still causes one more event.
+  const std::vector<std::string> expected{"first", "", "", "1", "2", "3"};
+  for (const auto &payload : expected)
+  {
+    REQUIRE(rig.send(payload, rig.target));
+  }
+  rig.allQueued = true;
+
+  CHECK(iora::test::waitFor([&] { return rig.count.load() >= expected.size(); }, 2000ms));
+  CHECK(rig.received() == expected);
+  CHECK_FALSE(rig.waitFailed.load());
+  CHECK_FALSE(rig.closed.load());
 }

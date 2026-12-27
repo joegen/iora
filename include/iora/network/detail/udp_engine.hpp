@@ -824,6 +824,9 @@ private:
   /// inbound adopts it. '<'/'>' cannot appear in inet_ntop output, so the key is collision-free.
   static constexpr const char *VIA_LOCAL_SENTINEL = "<via>";
 
+  /// Reads from one socket before the others are served.
+  static constexpr int MAX_DATAGRAMS_PER_WAKE = 16;
+
   /// Captured local destination address for wildcard-bind reply-source selection (RFC 3581 §4,
   /// tracker 2026-10-03-1). family == AF_UNSPEC means "send unpinned" (specific bind, multicast/
   /// broadcast dest, unadopted via, or no/truncated cmsg). Trivially copyable so it rides in OutDg
@@ -2373,6 +2376,10 @@ private:
     return true;
   }
 
+  /// \brief Read at most MAX_DATAGRAMS_PER_WAKE datagrams, so that one busy socket cannot hold
+  /// the I/O thread (architecture/iora/engine_read_budget.json). Dropped ones count too. If it
+  /// stops at the limit, it arms the socket again: edge-triggered epoll gives no new event for
+  /// datagrams that already wait.
   void readFromListener(Listener *lst)
   {
     // Hot path (tracker 2026-10-02-3 M-D): allocate the receive buffer ONCE per call, not per
@@ -2390,7 +2397,7 @@ private:
       cmsghdr align;
       std::uint8_t b[CMSG_SPACE(sizeof(in6_pktinfo)) + CMSG_SPACE(sizeof(in_pktinfo))];
     } control{};
-    for (;;)
+    for (int reads = 0; reads < MAX_DATAGRAMS_PER_WAKE; ++reads)
     {
       sockaddr_storage from{};
       iov.iov_base = buf.data();
@@ -2518,12 +2525,15 @@ private:
       if (n < 0)
       {
         if (errno == EAGAIN || errno == EWOULDBLOCK)
-          break;
+        {
+          return;
+        }
         error(TransportError::Socket, "recvmsg: " + lastErr());
-        break;
+        return;
       }
       // n==0 acceptable
     }
+    updateListener(lst);
   }
 
   void flushListener(Listener *lst)
@@ -3165,7 +3175,9 @@ private:
       // datagram (the BufferView is valid only during the synchronous onData, so reuse is safe;
       // mirrors readFromListener / tcp_engine).
       std::vector<std::uint8_t> buf(_config.ioReadChunk);
-      for (;;)
+      // The same limit as in readFromListener.
+      int reads = 0;
+      for (; reads < MAX_DATAGRAMS_PER_WAKE; ++reads)
       {
         int n = ::recv(s->fd, buf.data(), (int)buf.size(), 0);
         if (n > 0)
@@ -3184,7 +3196,7 @@ private:
         {
           invokeUserCallback(copyCallback(_cbMutex, _cbs.onData), s->id,
                              iora::core::BufferView{nullptr, 0}, std::chrono::steady_clock::now());
-          break;
+          continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK)
         {
@@ -3192,6 +3204,10 @@ private:
         }
         closeNow(s, TransportError::Socket, lastErr(), 0);
         return;
+      }
+      if (reads == MAX_DATAGRAMS_PER_WAKE)
+      {
+        updateClient(s);
       }
     }
     if (events & EPOLLOUT)
