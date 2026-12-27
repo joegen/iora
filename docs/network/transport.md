@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Version** | 1.26 |
+| **Version** | 1.27 |
 | **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/network/transport.hpp` |
@@ -44,6 +44,7 @@
 | 1.24 | 2026-12-27 | **A silently dropped SIP connection is found in seconds** (tracker 2026-12-26-17). New field `tcpUserTimeout` (`TCP_USER_TIMEOUT`, off by default; §7.2). `forSipTcp()` sets it to 20 s, with `tcpKeepalive.idle` 10 (was 120) and `tcpKeepalive.interval` 4 (was 10) (§7.6). `tcpKeepalive.count` has no effect while the new field is set. |
 | 1.25 | 2026-12-27 | **A connection can skip the name check** (tracker coding_trackers `tasks/iora_sip/2026-12-27-2`). New field `TlsClientOptions::checkName`, default `true` (§3.11). |
 | 1.26 | 2026-12-27 | **One busy connection or socket no longer holds the I/O thread** (trackers 2026-12-27-1 and 2026-11-12-1). The TCP engine reads about 64 KB from one connection, the UDP engine 16 datagrams from one socket, and then serves the others (§7.2 `useEdgeTriggered`, §10). Before, a peer that sent faster than `onData` handled blocked other sessions, timers, sends and `stop()`. A UDP client session now reads on after an empty datagram. |
+| 1.27 | 2026-12-27 | **The I/O thread sleeps while OpenSSL waits in a later handshake** (tracker 2026-12-27-2). After the first TLS handshake a connection can go back into one: a key update (TLS 1.3) or a renegotiation (TLS 1.2). The engine now asks epoll only for the direction that OpenSSL needs (`SSL_want()`). Before, one peer that held such a handshake back could keep a CPU core busy, and a TLS 1.2 renegotiation could stop the connection or close it with a loss of data. No interface or setting changes. New rows in §10. |
 
 ---
 
@@ -1201,6 +1202,8 @@ static constexpr unsigned kSipHostFlags   = 0x2u | 0x20u;   // RFC 5922: NO_WILD
 | **`ReadMode::Disabled` on UDP still incurs `recv()`** | UDP multiplexes many virtual sessions over one shared socket, so `setReadEnabled` cannot remove `EPOLLIN` for a single session; disabled UDP sessions still `recv()` and drop the data at the dispatch handler. TCP removes `EPOLLIN` and avoids the syscall. | By design (shared-socket UDP). |
 | **Data that still waits can be lost when a TCP/TLS connection closes** | The engine reads about 64 KB from one connection and then runs commands and other sessions. If the connection closes while more than that waits, the rest is dropped. This happens when the application, `stop()` or an engine limit closes it, or when a send fails because the peer has closed or reset the connection. If only the peer closes, nothing is lost: the engine reads to the end of the data first. | Accepted: it needs more than 64 KB of unread data and a close at the same moment. |
 | **TLS messages without data do not count toward the read limit** | OpenSSL handles them (for example key updates) inside one `SSL_read` call. A peer that finished the TLS handshake and sends only those without a pause can hold the I/O thread. | Accepted. |
+| **Sends wait while a later TLS handshake is open** | After the first handshake OpenSSL can go back into one (key update, renegotiation). Until that handshake is complete it takes no data, so `send()` only fills the write queue. If the peer never completes it, the connection ends with `idleTimeout`, with `writeStallTimeout` if it is set, or when the queue is full (`maxWriteQueue`). | By design of TLS. |
+| **`ReadMode::Disabled` and a TLS 1.2 renegotiation (client side)** | If the application switches reading off during a renegotiation and then sends, and data of the server arrives before its handshake answer, the connection closes and that data is lost. | Accepted: to avoid it, the engine would have to read although reading is off. |
 | **`BufferOverflow` is terminal per session** | Once a `Sync`-mode append exceeds `maxSyncReceiveBuffer`, the buffer's overflow flag is set and never cleared (dropped bytes corrupt the stream irrecoverably); a retry re-reports `BufferOverflow`. The caller **must** close the session. | By design (N-2). |
 | **`maxSessions == 0` leaves per-session receive memory unbounded on a stream transport** | `maxSessions` is the only bound on aggregate per-session receive memory; `0` (the default) means the effective ceiling is the process fd limit. Set it explicitly on untrusted stream transports. The limit then also refuses your own outgoing connects, because both kinds share one count. | By design; document + set per deployment. |
 | **A certificate file cut between two certificates is loaded** | `reloadTlsCertificates()` and `start()` accept a file that ends exactly between two certificates, because it is a complete, shorter chain. New connections then lack the intermediate certificate, and a peer that does not know it refuses them. The next reload with the whole file repairs it. | By design: a chain can be shorter on purpose. Write files with a rename (§7.4). |

@@ -1380,7 +1380,8 @@ private:
     std::atomic<bool> closed{false};
     // C5: when false, EPOLLIN is withheld from this session's epoll interest so
     // the read/re-arm path (updateInterest) does not deliver read events for a
-    // ReadMode::Disabled session. I/O thread only. Defaults enabled.
+    // ReadMode::Disabled session (not so while OpenSSL is back in a handshake: see
+    // updateInterest). I/O thread only. Defaults enabled.
     bool readEnabled{true};
 
     MonoTime created{}, lastActivity{};
@@ -3729,7 +3730,8 @@ private:
     // C5: withhold EPOLLIN while read is disabled for this session. This is the
     // single EPOLLIN re-arm site for established sessions, so gating here keeps a
     // ReadMode::Disabled session from re-arming read events. EPOLLOUT (needWrite)
-    // and the edge-triggered flag below are unaffected.
+    // and the edge-triggered flag below are unaffected. A session that is back in a
+    // handshake has its own rule below.
     std::uint32_t ev = 0;
     // Peer half-close (FIN) detection is a connection-lifecycle event, armed
     // INDEPENDENTLY of the C5 application-data read-gate below (tracker
@@ -3785,8 +3787,7 @@ private:
 
   /// \brief C5 (I/O thread): apply a read enable/disable for a session. Sets the
   /// per-session readEnabled flag then re-derives the epoll interest via
-  /// updateInterest, which withholds/restores EPOLLIN while preserving EPOLLOUT
-  /// (iff a write is pending) and the edge-triggered flag (iff config).
+  /// updateInterest.
   void doSetReadEnabled(SessionId sid, bool enabled)
   {
     auto it = _sessions.find(sid);

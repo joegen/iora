@@ -2190,6 +2190,7 @@ struct TlsWaitRig
     };
     cbs.onClose = [this](SessionId, const TransportErrorInfo &info)
     {
+      engineSsl = nullptr; // the engine has freed it
       closeCode = static_cast<int>(info.code);
       closes++;
     };
@@ -2238,7 +2239,8 @@ struct TlsWaitRig
     return tcptest::runOnIo(*tx,
                             [&]
                             {
-                              postponed = ::SSL_in_init(engineSsl) == 0 &&
+                              postponed = engineSsl != nullptr &&
+                                          ::SSL_in_init(engineSsl) == 0 &&
                                           ::SSL_renegotiate_pending(engineSsl) == 1;
                             }) &&
            postponed;
@@ -2536,7 +2538,8 @@ TEST_CASE("WD-T1 the engine sleeps while its key update waits for a full send bu
                     << "; at the maximum the kernel refused another record than the key update");
   REQUIRE(stopped);
 
-  CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+  const std::uint64_t wakeups = rig.wakeupsIn500ms();
+  CHECK(wakeups < kSleepingWakeups);
   CHECK(rig.received().size() == requests - 1);
   CHECK(rig.closes == 0);
 
@@ -2568,7 +2571,8 @@ TEST_CASE("WD-T2 the engine sleeps while a TLS 1.2 server does not answer its Cl
   const std::string payload = tcptest::patternPayload(0, 100);
   rig.send(payload);
 
-  CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+  const std::uint64_t wakeups = rig.wakeupsIn500ms();
+  CHECK(wakeups < kSleepingWakeups);
   CHECK(rig.closes == 0);
 
   CHECK(server.read(100) == payload);
@@ -2613,12 +2617,15 @@ TEST_CASE("WD-T3 the engine sleeps while a TLS 1.3 client holds back half a key 
     REQUIRE(client.write(packet));
     REQUIRE(rig.waitForData("x"));
 
-    CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+    const std::uint64_t wakeups = rig.wakeupsIn500ms();
+    CHECK(wakeups < kSleepingWakeups);
     CHECK(client.gotNothing());
 
-    REQUIRE(client.write(oldKey.handshake(kLastPart)));
+    const std::string last = oldKey.handshake(kLastPart);
+    REQUIRE(client.write(last));
     CHECK(client.tls.readExact(kAnswer) == tcptest::patternPayload(0, kAnswer));
-    REQUIRE(client.write(newKey.data("y")));
+    const std::string next = newKey.data("y");
+    REQUIRE(client.write(next));
     CHECK(client.tls.readExact(kAnswer) == tcptest::patternPayload(kAnswer, kAnswer));
     CHECK(rig.received() == "xy");
     CHECK(rig.closes == 0);
@@ -2639,14 +2646,17 @@ TEST_CASE("WD-T3 the engine sleeps while a TLS 1.3 client holds back half a key 
 
     const std::string last = oldKey.handshake(kLastPart);
     REQUIRE(client.write(last.substr(0, 10)));
-    CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+    const std::uint64_t wakeupsBeforeSend = rig.wakeupsIn500ms();
+    CHECK(wakeupsBeforeSend < kSleepingWakeups);
     const std::string payload = tcptest::patternPayload(0, 100);
     rig.send(payload);
-    CHECK(rig.wakeupsIn500ms() < kSleepingWakeups);
+    const std::uint64_t wakeupsAfterSend = rig.wakeupsIn500ms();
+    CHECK(wakeupsAfterSend < kSleepingWakeups);
     CHECK(client.gotNothing());
 
     // The request comes together with the end of the key update, but reading is off.
-    REQUIRE(client.write(last.substr(10) + newKey.data("y")));
+    const std::string rest = last.substr(10) + newKey.data("y");
+    REQUIRE(client.write(rest));
     CHECK(client.tls.readExact(payload.size()) == payload);
     REQUIRE(rig.ioDone());
     CHECK(rig.received() == "x");
@@ -2736,6 +2746,29 @@ TEST_CASE("WD-T6 a TLS 1.2 renegotiation that waits for a half sent record start
     CHECK(server.write(payload));
     CHECK(rig.waitForData(payload));
     CHECK(rig.closes == 0);
+  }
+
+  SECTION("one send, and the server has ended its side")
+  {
+    // The read that starts the handshake closes the session. The hook drops the events of the
+    // server's end, so no other call can.
+    const std::string payload = tcptest::patternPayload(0, 100);
+    rig.send(payload);
+    REQUIRE(tcptest::waitFor([&] { return rig.refused > 0; }));
+    server.askForNewHandshake();
+    REQUIRE(tcptest::waitFor([&] { return rig.renegotiationPostponed(); }));
+    rig.eventMask = ~static_cast<std::uint32_t>(EPOLLIN | EPOLLRDHUP);
+    REQUIRE(rig.ioDone());
+    REQUIRE(::shutdown(server.fd.get(), SHUT_WR) == 0);
+    REQUIRE(waitForConfirmation(server.fd.get()));
+    REQUIRE(rig.closes == 0);
+
+    rig.refuseAllWrites = false;
+    CHECK(tcptest::waitFor([&] { return rig.closes != 0; }, 5000ms));
+    CHECK(rig.ioDone());
+    CHECK(rig.closes == 1);
+    CHECK(rig.closeCode == static_cast<int>(TransportError::TLSIO));
+    CHECK(server.read(100) == payload);
   }
 
   SECTION("three sends, and data of the server waits")
