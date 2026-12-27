@@ -128,35 +128,18 @@ public:
     _epollFd = ::epoll_create1(EPOLL_CLOEXEC);
     if (_epollFd < 0)
     {
-      error(TransportError::Config, "epoll_create1: " + lastErr());
-      _running.store(false);
-      return StartResult::err(TransportErrorInfo{TransportError::Config, "epoll_create1: " + lastErr()});
+      return startFailed("epoll_create1: " + lastErr());
     }
     _eventFd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (_eventFd < 0)
     {
-      error(TransportError::Config, "eventfd: " + lastErr());
-      cleanupFail();
-      return StartResult::err(TransportErrorInfo{TransportError::Config, "eventfd: " + lastErr()});
+      return startFailed("eventfd: " + lastErr());
     }
     addEpoll(_eventFd, EPOLLIN);
-    // Commands queued before start() (addListener() on a stopped engine) were pushed while
-    // _eventFd was -1, so no wakeup was written for them: signal the fresh eventfd so the
-    // first epoll_wait processes them.
-    {
-      std::lock_guard<std::mutex> g(_qmx);
-      if (!_q.empty())
-      {
-        std::uint64_t one = 1;
-        (void)::write(_eventFd, &one, sizeof(one));
-      }
-    }
     _timerFd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
     if (_timerFd < 0)
     {
-      error(TransportError::Config, "timerfd_create: " + lastErr());
-      cleanupFail();
-      return StartResult::err(TransportErrorInfo{TransportError::Config, "timerfd_create: " + lastErr()});
+      return startFailed("timerfd_create: " + lastErr());
     }
     addEpoll(_timerFd, EPOLLIN);
     armGc(_config.gcInterval);
@@ -209,12 +192,18 @@ public:
     }
     catch (const std::exception &ex)
     {
-      const std::string reason = std::string("thread start: ") + ex.what();
-      // First cleanupFail(): a stop() inside onError must find an engine that does not run,
-      // or it queues a Shutdown that ends the next good start.
-      cleanupFail();
-      error(TransportError::Config, reason);
-      return StartResult::err(TransportErrorInfo{TransportError::Config, reason});
+      return startFailed(std::string("thread start: ") + ex.what());
+    }
+    // Commands queued before start() (addListener() on a stopped engine) were pushed while
+    // _eventFd was -1, so no wakeup was written for them. Signal the loop only here, after
+    // _loop is assigned: a callback of such a command can read _loop (getIoThreadId()).
+    {
+      std::lock_guard<std::mutex> g(_qmx);
+      if (!_q.empty())
+      {
+        std::uint64_t one = 1;
+        (void)::write(_eventFd, &one, sizeof(one));
+      }
     }
     return StartResult::ok();
   }
@@ -3696,6 +3685,16 @@ private:
       _epollFd = -1;
     }
     _running.store(false);
+  }
+
+  /// \brief End a failed start(): clean up, report, return the error. First cleanupFail():
+  /// a stop() inside onError must find an engine that does not run, or it queues a Shutdown
+  /// that ends the next good start.
+  StartResult startFailed(const std::string &reason)
+  {
+    cleanupFail();
+    error(TransportError::Config, reason);
+    return StartResult::err(TransportErrorInfo{TransportError::Config, reason});
   }
 
   struct AtomicStats

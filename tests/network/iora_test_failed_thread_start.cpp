@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //
 // A start that fails leaves nothing behind (architecture/iora/failed_thread_start_descriptors.json,
-// rows FT-T1 to FT-T4): TimerService and UdpEngine close their descriptors when their thread
-// cannot start, and the same object can be started again.
+// rows FT-T1 to FT-T4): TimerService and UdpEngine close their descriptors when a start
+// fails, and the same object can be started again.
 //
 // How a call fails: a helper thread sets a seccomp filter for itself, so the chosen system calls
 // return an error in this thread only. A filter cannot be removed, so each blocked call gets its
@@ -17,16 +17,16 @@
 #include "iora_test_net_utils.hpp"
 #include "network/tcp_connect_test_fixtures.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
-#include <initializer_list>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -53,8 +53,16 @@ namespace
 {
 constexpr int kTries = 5;
 
+/// System calls that fail, their errno, and the text that the failure must give.
+struct Failure
+{
+  std::vector<long> calls;
+  int error;
+  const char *text;
+};
+
 /// Let \p calls fail with \p error in the calling thread, for the rest of its life.
-bool blockCalls(std::initializer_list<long> calls, int error)
+bool blockCalls(const std::vector<long> &calls, int error)
 {
   std::vector<sock_filter> filter;
   filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)));
@@ -81,7 +89,7 @@ struct Outcome
 
 /// Run \p attempt kTries times in a helper thread in which \p calls fail. \p attempt returns
 /// true if it got a failed result, and sets the text.
-std::vector<Outcome> tryWithBlocked(std::initializer_list<long> calls, int error,
+std::vector<Outcome> tryWithBlocked(const std::vector<long> &calls, int error,
                                     const std::function<bool(std::string &)> &attempt)
 {
   std::vector<Outcome> outcomes;
@@ -132,13 +140,18 @@ bool timerFires(TimerService &timer)
          waitFor([&] { return fired->load(); }, 3000ms);
 }
 
-/// Throws once, at the log line that ends a good start, when armed.
-struct ThrowingLogger : TimerLogger
+/// Counts the Error lines. When armed, throws once at the log line that ends a good start.
+struct TestLogger : TimerLogger
 {
   std::atomic<bool> armed{false};
+  std::atomic<int> errors{0};
 
-  void log(Level, const std::string &message, TimerError, int) override
+  void log(Level level, const std::string &message, TimerError, int) override
   {
+    if (level == Level::Error)
+    {
+      errors++;
+    }
     if (message == "Timer service started successfully" && armed.exchange(false))
     {
       throw std::runtime_error("logger");
@@ -167,25 +180,32 @@ TEST_CASE("FT-T1 a timer whose thread cannot start leaves no descriptor open",
   CHECK(timerFires(timer));
 }
 
-TEST_CASE("FT-T2 a timer restart whose thread cannot start gives a failed result",
+TEST_CASE("FT-T2 a timer restart that fails gives a failed result",
           "[timer][failed_start][ft_t2]")
 {
   SECTION("and the same object starts later")
   {
-    std::atomic<int> handlerCalls{0};
-    std::atomic<bool> handlerSystemError{true};
-    TimerService timer;
+    const Failure f =
+      GENERATE(Failure{{__NR_clone, __NR_clone3}, EAGAIN, "timer start failed: "},
+               Failure{{__NR_epoll_ctl}, ENOMEM, "epoll_ctl(ADD) failed"});
+    CAPTURE(f.text);
+
+    std::vector<std::string> messages; // written by the helper thread, read after its join()
+    bool onlySystemErrors = true;
+    auto logger = std::make_shared<TestLogger>();
+    TimerService timer(TimerServiceConfig{}, logger);
     timer.setErrorHandler(
-      [&](TimerError error, const std::string &, int)
+      [&](TimerError error, const std::string &message, int)
       {
-        handlerCalls++;
-        handlerSystemError = handlerSystemError && error == TimerError::SystemError;
+        messages.push_back(message);
+        onlySystemErrors = onlySystemErrors && error == TimerError::SystemError;
       });
     REQUIRE(timer.stop().success);
     REQUIRE(timer.reset().success);
 
     const std::size_t before = countOpenFds();
-    const auto outcomes = tryWithoutThreads(
+    const auto outcomes = tryWithBlocked(
+      f.calls, f.error,
       [&](std::string &text)
       {
         const auto r = timer.start();
@@ -199,8 +219,14 @@ TEST_CASE("FT-T2 a timer restart whose thread cannot start gives a failed result
       CHECK(o.text.find("Start failed: ") == 0);
     }
     CHECK(timer.getState() == LifecycleState::Reset);
-    CHECK(handlerCalls.load() == kTries);
-    CHECK(handlerSystemError.load());
+    CHECK(messages.size() == static_cast<std::size_t>(kTries));
+    for (const auto &m : messages)
+    {
+      CHECK(m.find(f.text) == 0);
+      CHECK(m.size() > std::string(f.text).size());
+    }
+    CHECK(onlySystemErrors);
+    CHECK(logger->errors.load() == kTries);
     CHECK(timer.getStats().systemErrors.load() == static_cast<std::uint64_t>(kTries));
 
     REQUIRE(timer.start().success);
@@ -214,7 +240,12 @@ TEST_CASE("FT-T2 a timer restart whose thread cannot start gives a failed result
       TimerService timer;
       REQUIRE(timer.stop().success);
       REQUIRE(timer.reset().success);
-      tryWithoutThreads([&](std::string &) { return !timer.start().success; });
+      const auto outcomes =
+        tryWithoutThreads([&](std::string &) { return !timer.start().success; });
+      for (const auto &o : outcomes)
+      {
+        CHECK(o.failedResult);
+      }
     }
     CHECK(countOpenFds() == before);
   }
@@ -223,7 +254,7 @@ TEST_CASE("FT-T2 a timer restart whose thread cannot start gives a failed result
   {
     const std::size_t before = countOpenFds();
     {
-      auto logger = std::make_shared<ThrowingLogger>();
+      auto logger = std::make_shared<TestLogger>();
       TimerService timer(TimerServiceConfig{}, logger);
       REQUIRE(timer.stop().success);
       REQUIRE(timer.reset().success);
@@ -238,19 +269,13 @@ TEST_CASE("FT-T2 a timer restart whose thread cannot start gives a failed result
 TEST_CASE("FT-T3 a timer whose system call fails leaves no descriptor open",
           "[timer][failed_start][ft_t3]")
 {
-  struct Variant
-  {
-    long call;
-    int error;
-    const char *text;
-  };
-  const Variant v = GENERATE(Variant{__NR_timerfd_create, EMFILE, "timerfd_create failed"},
-                             Variant{__NR_eventfd2, EMFILE, "eventfd create failed"},
-                             Variant{__NR_epoll_ctl, ENOMEM, "epoll_ctl(ADD) failed"});
-  CAPTURE(v.text);
+  const Failure f = GENERATE(Failure{{__NR_timerfd_create}, EMFILE, "timerfd_create failed"},
+                             Failure{{__NR_eventfd2}, EMFILE, "eventfd create failed"},
+                             Failure{{__NR_epoll_ctl}, ENOMEM, "epoll_ctl(ADD) failed"});
+  CAPTURE(f.text);
 
   const std::size_t before = countOpenFds();
-  const auto outcomes = tryWithBlocked({v.call}, v.error,
+  const auto outcomes = tryWithBlocked(f.calls, f.error,
                                        [](std::string &)
                                        {
                                          TimerService timer;
@@ -260,13 +285,20 @@ TEST_CASE("FT-T3 a timer whose system call fails leaves no descriptor open",
   for (const auto &o : outcomes)
   {
     CHECK(o.timerException);
-    CHECK(o.text.find(v.text) != std::string::npos);
+    CHECK(o.text.find(f.text) != std::string::npos);
   }
 }
 
-TEST_CASE("FT-T4 a UDP engine whose thread cannot start can be started again",
+TEST_CASE("FT-T4 a UDP engine whose start fails can be started again",
           "[udp][failed_start][ft_t4]")
 {
+  const Failure f =
+    GENERATE(Failure{{__NR_clone, __NR_clone3}, EAGAIN, "thread start: "},
+             Failure{{__NR_epoll_create1}, EMFILE, "epoll_create1: "},
+             Failure{{__NR_eventfd2}, EMFILE, "eventfd: "},
+             Failure{{__NR_timerfd_create}, EMFILE, "timerfd_create: "});
+  CAPTURE(f.text);
+
   std::atomic<int> errors{0};
   std::atomic<int> runningInError{0};
   std::atomic<bool> received{false};
@@ -284,12 +316,17 @@ TEST_CASE("FT-T4 a UDP engine whose thread cannot start can be started again",
   { received = true; };
   engine.setCallbacks(cbs);
 
+  // Open until the end, so the listener port cannot be the port of the sender.
+  std::uint16_t senderPort = 0;
+  const testnet::ScopedFd sender = testnet::bindLoopbackV4Ephemeral(SOCK_DGRAM, senderPort);
+
   // Added before start(): start() alone must bind it.
   const std::uint16_t port = testnet::getFreePortUDP();
   REQUIRE(engine.addListener("127.0.0.1", port, TlsMode::None).isOk());
 
   const std::size_t before = countOpenFds();
-  const auto outcomes = tryWithoutThreads(
+  const auto outcomes = tryWithBlocked(
+    f.calls, f.error,
     [&](std::string &text)
     {
       const auto r = engine.start();
@@ -304,28 +341,24 @@ TEST_CASE("FT-T4 a UDP engine whose thread cannot start can be started again",
   for (const auto &o : outcomes)
   {
     CHECK(o.failedResult);
-    CHECK(o.text.find("thread start: ") == 0);
+    CHECK(o.text.find(f.text) == 0);
   }
   CHECK(errors.load() == kTries);
   CHECK(runningInError.load() == 0);
   CHECK_FALSE(engine.isRunning());
 
   REQUIRE(engine.start().isOk());
-  {
-    std::uint16_t senderPort = 0;
-    const testnet::ScopedFd sender = testnet::bindLoopbackV4Ephemeral(SOCK_DGRAM, senderPort);
-    sockaddr_in to{};
-    to.sin_family = AF_INET;
-    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    to.sin_port = htons(port);
-    CHECK(waitFor(
-      [&]
-      {
-        ::sendto(sender.get(), "x", 1, 0, reinterpret_cast<const sockaddr *>(&to), sizeof(to));
-        return received.load();
-      },
-      3000ms));
-  }
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  to.sin_port = htons(port);
+  CHECK(waitFor(
+    [&]
+    {
+      ::sendto(sender.get(), "x", 1, 0, reinterpret_cast<const sockaddr *>(&to), sizeof(to));
+      return received.load();
+    },
+    3000ms));
   engine.stop();
   CHECK(countOpenFds() == before);
 }

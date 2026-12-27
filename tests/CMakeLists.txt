@@ -382,7 +382,7 @@ if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_dns_transport_retry)
     set_tests_properties(network::iora_test_dns_transport_retry PROPERTIES TIMEOUT 60)
 endif()
 
-# A UDP listener that start() never binds must fail this test and not stall the run.
+# A stop() or a destructor that never returns must fail this test and not stall the run.
 if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_failed_thread_start)
     set_tests_properties(network::iora_test_failed_thread_start PROPERTIES TIMEOUT 60)
 endif()
