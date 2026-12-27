@@ -990,6 +990,7 @@ private:
     // binding. Empty verifyName => the setup site inspects the connect address.
     std::string verifyName;
     unsigned x509HostFlags{0};
+    bool checkName{true};
   };
 
   /// \brief I/O-thread-only record of a named-host connect awaiting off-thread
@@ -1229,7 +1230,7 @@ private:
       // on the rare inUse path) so the lock hold stays minimal — never build/copy under
       // the registry lock. Discarding a to-be-unused Command on single-shot rejection is
       // cheaper than a longer hold or a double lock acquisition.
-      ConnectReq cr{sid, host, port, tls, opts.verifyName, opts.x509HostFlags};
+      ConnectReq cr{sid, host, port, tls, opts.verifyName, opts.x509HostFlags, opts.checkName};
       Command cmd = Command::connect(cr);
       {
         std::unique_lock<std::shared_mutex> wl(_sessionRwMutex);
@@ -2511,14 +2512,17 @@ private:
     // the resumed named-host path reaches the setup site with it (arch C1 HI-1).
     std::string verifyName = cr.verifyName;
     unsigned x509HostFlags = cr.x509HostFlags;
+    bool checkName = cr.checkName;
     return [this, gate, sid, host = std::move(host), port, tls,
-            verifyName = std::move(verifyName), x509HostFlags](iora::network::ResolveResult r)
+            verifyName = std::move(verifyName), x509HostFlags,
+            checkName](iora::network::ResolveResult r)
     {
       // Built OUTSIDE gate->m; on bad_alloc here r (and its addrs) frees on
       // unwind and the resolve-timeout backstops the missing terminal (#16).
       std::function<void()> resume =
-        [this, sid, host, port, tls, verifyName, x509HostFlags, addrs = r.addrs, gai = r.gaiCode]
-        { resumeConnect(sid, host, port, tls, verifyName, x509HostFlags, addrs, gai); };
+        [this, sid, host, port, tls, verifyName, x509HostFlags, checkName, addrs = r.addrs,
+         gai = r.gaiCode]
+        { resumeConnect(sid, host, port, tls, verifyName, x509HostFlags, checkName, addrs, gai); };
       std::lock_guard<std::mutex> g(gate->m);
       if (gate->closed)
       {
@@ -2532,7 +2536,7 @@ private:
   /// erased the pending entry; a stale sid (already resolved/closed/torn down)
   /// no-ops and lets \p addrs free.
   void resumeConnect(SessionId sid, const std::string &host, std::uint16_t port, TlsMode tls,
-                     const std::string &verifyName, unsigned x509HostFlags,
+                     const std::string &verifyName, unsigned x509HostFlags, bool checkName,
                      std::shared_ptr<iora::network::OwnedAddrInfo> addrs, int gai)
   {
     try
@@ -2562,8 +2566,8 @@ private:
         err(TransportError::Resolve, std::string("resolve failed: ") + msg);
         return;
       }
-      connectFromAddrs(ConnectReq{sid, host, port, tls, verifyName, x509HostFlags}, addrs->get(),
-                       std::move(buffered), setupOverflowed, true);
+      connectFromAddrs(ConnectReq{sid, host, port, tls, verifyName, x509HostFlags, checkName},
+                       addrs->get(), std::move(buffered), setupOverflowed, true);
     }
     catch (...)
     {
@@ -2847,7 +2851,8 @@ private:
       // Per-connection calls on s->ssl only (never the shared _sslCli CTX). The
       // reference identity (cr.verifyName) is DISTINCT from the connect address
       // (cr.host is a pre-resolved IP on the resolved path). Identity follows
-      // verifyPeer. See architecture/iora/transport_tls_sni_identity.json (C1).
+      // verifyPeer; checkName=false skips only the comparison.
+      // See architecture/iora/transport_tls_sni_identity.json (C1).
       // refName: verifyName if set, else fall back to the connect address (LO-2).
       const std::string &refName = !cr.verifyName.empty() ? cr.verifyName : cr.host;
       if (_config.clientTls.verifyPeer)
@@ -2873,7 +2878,7 @@ private:
         X509_VERIFY_PARAM *vp = ::SSL_get0_param(s->ssl);
         if (isIpLiteral(name))
         {
-          if (::X509_VERIFY_PARAM_set1_ip_asc(vp, name.c_str()) != 1)
+          if (cr.checkName && ::X509_VERIFY_PARAM_set1_ip_asc(vp, name.c_str()) != 1)
           {
             failClosedPreInsertion("TLS identity binding failed (set1_ip_asc)");
             return false;
@@ -2887,7 +2892,7 @@ private:
             return false;
           }
           ::X509_VERIFY_PARAM_set_hostflags(vp, cr.x509HostFlags);
-          if (::SSL_set1_host(s->ssl, name.c_str()) != 1)
+          if (cr.checkName && ::SSL_set1_host(s->ssl, name.c_str()) != 1)
           {
             failClosedPreInsertion("TLS identity binding failed (set1_host)");
             return false;

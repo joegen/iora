@@ -267,14 +267,17 @@ struct ConnectOutcome
 // that drives the off-thread resolver).
 static ConnectOutcome doConnect(TestPki &pki, const std::shared_ptr<TestPki::Leaf> &leaf,
                                 const std::string &host, const std::string &verifyName,
-                                bool verifyPeer = true, const std::string &caOverride = "")
+                                bool verifyPeer = true, const std::string &caOverride = "",
+                                bool checkName = true)
 {
   BareTlsServer server(leaf->certFile->path, leaf->keyFile->path);
   server.start();
   auto client = makeClient(caOverride.empty() ? pki.caFile->path : caOverride, verifyPeer);
   std::atomic<int> onc{0};
   client->onConnect([&](SessionId, const TransportAddress &) { onc++; });
-  auto r = client->connectSync(host, server.port, TlsMode::Client, httpsOpts(verifyName), 5000ms);
+  TlsClientOptions opts = httpsOpts(verifyName);
+  opts.checkName = checkName;
+  auto r = client->connectSync(host, server.port, TlsMode::Client, opts, 5000ms);
   ConnectOutcome out;
   out.ok = r.isOk();
   {
@@ -360,6 +363,45 @@ TEST_CASE("resume path preserves identity: named host drives resolver", "[tls][i
   auto r = doConnect(pki, lf, "localhost", "example.com");
   REQUIRE(r.ok);
   REQUIRE(r.sni == "example.com"); // vacuous unless resolution actually ran
+}
+
+// checkName=false skips only the name comparison: the chain, the expiry date and SNI
+// work as before.
+TEST_CASE("checkName=false: another name accepted, chain still verified", "[tls][identity]")
+{
+  TestPki pki;
+  auto other = pki.leaf("other.example.com", {"DNS:other.example.com"});
+  auto connect = [&](const std::shared_ptr<TestPki::Leaf> &leaf, const std::string &host,
+                     const std::string &verifyName, bool checkName)
+  { return doConnect(pki, leaf, host, verifyName, true, "", checkName); };
+
+  SECTION("IP address as reference identity")
+  {
+    REQUIRE_FALSE(connect(other, "127.0.0.1", "127.0.0.1", true).ok);
+    auto r = connect(other, "127.0.0.1", "127.0.0.1", false);
+    REQUIRE(r.ok);
+    REQUIRE(r.sni.empty());
+  }
+  SECTION("name as reference identity")
+  {
+    REQUIRE_FALSE(connect(other, "127.0.0.1", "example.com", true).ok);
+    auto r = connect(other, "127.0.0.1", "example.com", false);
+    REQUIRE(r.ok);
+    REQUIRE(r.sni == "example.com");
+  }
+  SECTION("named host resolved off-thread")
+  {
+    REQUIRE_FALSE(connect(other, "localhost", "example.com", true).ok);
+    REQUIRE(connect(other, "localhost", "example.com", false).ok);
+  }
+  SECTION("another CA and an expired certificate are refused")
+  {
+    TestPki otherCa;
+    auto foreign = otherCa.leaf("other.example.com", {"DNS:other.example.com"});
+    REQUIRE_FALSE(connect(foreign, "127.0.0.1", "127.0.0.1", false).ok);
+    auto expired = pki.leaf("other.example.com", {"DNS:other.example.com"}, -7200, -3600);
+    REQUIRE_FALSE(connect(expired, "127.0.0.1", "127.0.0.1", false).ok);
+  }
 }
 
 // task-4.6 negative / insecure paths: chain failures reject under verifyPeer=true;

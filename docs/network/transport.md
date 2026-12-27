@@ -4,7 +4,7 @@
 
 | | |
 |---|---|
-| **Version** | 1.24 |
+| **Version** | 1.25 |
 | **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/network/transport.hpp` |
@@ -42,6 +42,7 @@
 | 1.22 | 2026-12-23 | **`maxSessions` also refuses outgoing TCP/TLS connects** (tracker 2026-09-16-2). Until now the TCP engine applied the limit only to accepted connections, although outgoing ones counted too. At the limit `connect()` now ends with one `onClose(ResourceLimit, "session cap reached")`, as on UDP, and one `onError`; no socket is created. Accepted and outgoing sessions share one count. Nothing changes with the default `0`. A program that sets `maxSessions` on a TCP/TLS transport and also connects out must size it for both. The code table in §3.5 now lists `ResourceLimit` and `NotConnected`. Corrected: §4.2 and the send-validation row of §9 said that only TCP accepts a send before `onConnect`. |
 | 1.23 | 2026-12-26 | **A running transport takes a renewed TLS certificate** (tracker 2026-12-26-18). New `Transport::reloadTlsCertificates()` with `TlsReloadInfo`/`TlsReloadResult` (§2.5, §6.3, §7.4, §8.2, §8.3): new connections use the new certificate, open connections go on, a bad file changes nothing. **ALPN repaired:** the server now answers with exactly one name, chosen by its own order, and ends the handshake when no name is common (§7.4). Corrected: `verifyPeerNames` are set again on each new server context, not only in `start()`. |
 | 1.24 | 2026-12-27 | **A silently dropped SIP connection is found in seconds** (tracker 2026-12-26-17). New field `tcpUserTimeout` (`TCP_USER_TIMEOUT`, off by default; §7.2). `forSipTcp()` sets it to 20 s, with `tcpKeepalive.idle` 10 (was 120) and `tcpKeepalive.interval` 4 (was 10) (§7.6). `tcpKeepalive.count` has no effect while the new field is set. |
+| 1.25 | 2026-12-27 | **A connection can skip the name check** (tracker coding_trackers `tasks/iora_sip/2026-12-27-2`). New field `TlsClientOptions::checkName`, default `true` (§3.11). |
 
 ---
 
@@ -503,10 +504,13 @@ struct TlsClientOptions
 {
   std::string verifyName;      // reference identity (DNS A-label, e.g. "example.com"), or empty
   unsigned    x509HostFlags{0}; // OpenSSL X509_CHECK_FLAG_* bitmask; 0 = none
+  bool        checkName{true};  // false = do not compare the certificate with the reference identity
 };
 ```
 
 The type is **data-only** by design (no `std::function`, no OpenSSL type), so `transport_types.hpp` stays OpenSSL-include-free and can be included by non-TLS TUs. `verifyName` is the reference identity, **distinct from the connect address**: callers pre-resolve to an IP literal before `connect()`, so the connect address is not the domain. An empty `verifyName` falls back to inspecting the connect address (IP literal => no SNI + iPAddress match; resolved name => SNI + DNS match). An IP literal placed in `verifyName` is routed to the no-SNI / iPAddress branch, never sent as SNI.
+
+`checkName = false` skips only the comparison of the certificate with the reference identity. The certificate chain and its dates are still verified, a server without a certificate is still refused, and SNI is still sent for a name. Any holder of a certificate from a trusted CA is then accepted, so use it only when the caller has another reason to trust the peer. It has no effect when `clientTls.verifyPeer` is `false`, because then nothing is verified.
 
 For HTTPS, pass the macro-free constant `kHttpsHostFlags` (RFC 9525 §6.3: `NEVER_CHECK_SUBJECT | NO_PARTIAL_WILDCARDS`) as `x509HostFlags` so callers such as `http_client.hpp` never need an `<openssl/*>` include; its value is locked to the real OpenSSL macros by a `static_assert` in `tcp_engine.hpp`. `transport_types.hpp` also defines the SIP-flavored constants `kSipHostFlags` (RFC 5922: `NO_WILDCARDS | NEVER_CHECK_SUBJECT`) and `kSipHostFlagsAllowWildcards` for the SIP layer.
 
@@ -1175,7 +1179,7 @@ static constexpr unsigned kSipHostFlags   = 0x2u | 0x20u;   // RFC 5922: NO_WILD
 | Success-only accept/connect callbacks | No error parameter | Failed accepts are engine-internal; failed connects come via `onClose`/`onError`. |
 | Single protocol per instance | Each `Transport` handles TCP, UDP, or TLS/TCP | SIP composes two transports; multi-protocol would add complexity with no clear benefit. |
 | Presets on `TransportConfig` | `forSipTcp()`, etc. | Transport stays protocol-agnostic; use-case tuning is a config concern; factories never start or bind. |
-| Data-only `TlsClientOptions` | `verifyName` + `x509HostFlags`, no OpenSSL type | Keeps `transport_types.hpp` includable by non-TLS TUs; `kHttpsHostFlags`/`kSipHostFlags` let callers avoid `<openssl/*>`. |
+| Data-only `TlsClientOptions` | `verifyName` + `x509HostFlags` + `checkName`, no OpenSSL type | Keeps `transport_types.hpp` includable by non-TLS TUs; `kHttpsHostFlags`/`kSipHostFlags` let callers avoid `<openssl/*>`. |
 | DSCP at construction only, via shared helper | `config.dscpValue` applied at socket creation by `applyDscpToFd`; no per-session setter on the facade | One QoS knob; `IPV6_TCLASS`-primary + best-effort `IP_TOS` covers dual-stack mapped-IPv4 egress. One helper retired the byte-identical per-engine copies. |
 | Sync-timeout sentinel | `kUseConfigSyncTimeout` default arg resolved to `config.defaultSyncTimeout` | Lets the SIP presets' tuned timeouts apply by default without the ops hardcoding 30 s and ignoring config. |
 | Read gating at the fd level (C5) | `ReadMode::Disabled` calls `engine->setReadEnabled`; TCP removes `EPOLLIN`; UDP no-op | Avoids the wasted `recv()` syscalls a drop-at-callback disable incurred on TCP; UDP's shared socket cannot gate a single session. |

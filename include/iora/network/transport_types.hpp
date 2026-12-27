@@ -355,6 +355,9 @@ struct TlsClientOptions
   /// OpenSSL X509_CHECK_FLAG_* bitmask applied to the identity match. 0 = none.
   /// HTTPS callers pass kHttpsHostFlags.
   unsigned x509HostFlags{0};
+  /// false = do not compare the server certificate with the reference identity.
+  /// The certificate chain is still verified, and SNI is still sent for a name.
+  bool checkName{true};
 };
 
 /// \brief HTTPS host-verification flags (RFC 9525 §6.3), as a macro-free
