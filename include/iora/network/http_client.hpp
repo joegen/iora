@@ -555,6 +555,8 @@ public:
   };
 
 private:
+  /// \brief Build the transport and the DNS client. Called under _mutex. Each part is stored
+  ///        only after it started; when one fails, this throws and the next call builds it again.
   void ensureInitialized() const
   {
     if (!_transport)
@@ -577,16 +579,19 @@ private:
       transportConfig.clientTls.certFile = _tlsConfig.clientCertFile;
       transportConfig.clientTls.keyFile = _tlsConfig.clientKeyFile;
 
-      _transport = Transport::tcp(transportConfig); // HTTP client is TCP (S-3: shared_ptr factory)
-      auto startResult = _transport->start();
+      auto transport = Transport::tcp(transportConfig); // HTTP client is TCP
+      auto startResult = transport->start();
       if (startResult.isErr())
       {
         throw std::runtime_error("Failed to start HTTP client transport layer");
       }
+      _transport = std::move(transport);
+    }
 
-      // Create DNS client for domain resolution
+    if (!_dnsClient)
+    {
+      // The constructor starts the client or throws.
       _dnsClient = std::make_unique<DnsClient>();
-      _dnsClient->start();
     }
   }
 

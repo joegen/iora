@@ -5,8 +5,8 @@
 | | |
 |---|---|
 | **Component** | `iora::network::HttpClient`, `iora::network::HttpClientPool` (+ `PooledHttpClient`) |
-| **Version** | 2.5 |
-| **Date** | 2026-10-23 |
+| **Version** | 2.6 |
+| **Date** | 2026-12-27 |
 | **Status** | IMPLEMENTED |
 | **Header** | `include/iora/network/http_client.hpp` (client, RFC-9112 framing, exception taxonomy) and `include/iora/network/http_client_pool.hpp` (pool + `PooledHttpClient`) |
 | **Namespace** | `iora::network` |
@@ -32,6 +32,7 @@
 | 2.3 | 2026-09-24 | DOC-4 doc-review fixes: corrected the §5.3 / §7.4 claim that no acquisition succeeds after `close()`. An acquisition that starts after `close()` fails, but one already past its `_closed` check can still dequeue an idle client, because a closed `BlockingQueue` still hands out items it holds (`tryDequeue` ignores the closed flag). Idle clients keep their keep-alive connections until `~HttpClientPool`. Widened the lifetime invariant (§8, Known Limitations): the pool must outlive every call into it, including a blocked `get()`, because the destructor wakes the waiter and then destroys `_queue`. Qualified the §6.5 `ThreadPool` declaration-order advice: it holds only for `ShutdownMode::IMMEDIATE` with no timed-out `stop()` (a detached worker may touch a destroyed pool). Noted that teardown is unbounded because every queued task runs, and recommended `pool.get(timeout)`. Added the missing `leaseAcquireTimeout` field to the §10.3 `HttpClientPool::Config` listing. The Known Limitations drain-wait row now cites `coding_trackers:` tracker -15. Replaced the "not include-safe in multiple TUs" constraint with the evidence (all `transport_impl.hpp` definitions are `inline`, and a two-TU link succeeds), tracked in -21. |
 | 2.4 | 2026-09-25 | **Connect-timeout classification follows the TCP engine's setup-close codes** (tracker 2026-09-24-1, A7.1). The engine connect watchdog now closes `TransportError::Connect` + `sysErrno` `ETIMEDOUT` (was `Timeout`) and the handshake watchdog `TLSHandshake` + `ETIMEDOUT`; `acquireConnection` throws `HttpConnectTimeoutError` when the new free function `isConnectPhaseTimeout(err)` holds (`Timeout`, or `Connect`/`TLSHandshake` with `ETIMEDOUT`). Refusals, resets, handshake/verify failures and resolution failures stay `HttpRequestNotSentError`. The transport message is passed through unaltered and still contains "timeout"/"timed out". |
 | 2.5 | 2026-10-23 | **Loopback connect clamp removed** (tracker 2026-08-02-1, iora b2a5565). `acquireConnection` passes `Config::connectTimeout` to `connectSync` for every address; the former `min(connectTimeout, 200ms)` cap for `127.0.0.1`/`::1`/`localhost` is gone, so `connectTimeout` is observable against loopback. A connect to an unbound loopback port on a host that drops the SYN now fails at `connectTimeout` instead of 200 ms; `cancelInFlight()` and `JsonRpcClient` quiesce can wait that long for a parked loopback connect. The "`connectTimeout` not observable against loopback" Known-Limitations row is retired. The loopback anti-pattern is rewritten: do not use an unbound loopback port as a fast "connection refused" target; use `testnet::RefusingEndpoint`. |
+| 2.6 | 2026-12-27 | A start that failed is tried again by the next call; the transport and the `DnsClient` are kept only after they started. `setTlsConfig` is refused only after the transport has started. |
 
 ---
 
@@ -160,9 +161,9 @@ sequenceDiagram
 
 The client owns a `std::mutex _mutex`, a `std::condition_variable _cv`, a lazily-built `std::shared_ptr<Transport> _transport` and `std::unique_ptr<DnsClient> _dnsClient`, the connection cache `_connections`, the lease set `_leasedHosts`, and the `std::atomic<bool> _closing` shutdown latch.
 
-**Lazy initialization.** `ensureInitialized()` (called under `_mutex`) builds the transport on first use, so `setTlsConfig` can run first. It plumbs the *full* `TlsConfig` (CA file, client cert/key, `verifyPeer`) into `TransportConfig::clientTls` -- not just `verifyPeer` -- and starts a `DnsClient`. Because the transport reads `clientTls` exactly once, `setTlsConfig` throws `std::logic_error` if called after initialization rather than silently no-op.
+**Lazy initialization.** `ensureInitialized()` (called under `_mutex`) builds the transport on first use, so `setTlsConfig` can run first. It plumbs the *full* `TlsConfig` (CA file, client cert/key, `verifyPeer`) into `TransportConfig::clientTls` -- not just `verifyPeer` -- and starts a `DnsClient`. Because the transport reads `clientTls` exactly once, `setTlsConfig` throws `std::logic_error` if called after the transport has started rather than silently no-op. If the transport or the `DnsClient` cannot start, the call throws, and the next call tries again: only the part that is missing is built. While the `DnsClient` cannot start, requests to an IP address fail too.
 
-> **Call `setTlsConfig` before any transport-initializing call.** The first request initializes the transport, but so do `setDnsServers`, `addDnsServer`, and `getDnsServers` -- each calls `ensureInitialized()`. Any of them makes a subsequent `setTlsConfig` throw `std::logic_error`. Ordering rule: `setTlsConfig` first, *then* the DNS-server setters/getter, *then* requests.
+> **Call `setTlsConfig` before any transport-initializing call.** The first request initializes the transport, but so do `setDnsServers`, `addDnsServer`, and `getDnsServers` -- each calls `ensureInitialized()`. Once one of them has started the transport, a subsequent `setTlsConfig` throws `std::logic_error`. Ordering rule: `setTlsConfig` first, *then* the DNS-server setters/getter, *then* requests.
 
 **Copy/move.** Non-copyable **and** non-movable (all four special members `= delete`). It owns a `std::mutex`/`std::condition_variable` and live lease state; a `std::mutex` member makes a defaulted move implicitly deleted anyway, so the explicit `= delete` documents the intent. Heap-store via `std::shared_ptr<HttpClient>` when movability is needed -- exactly what `HttpClientPool` does.
 
@@ -295,7 +296,7 @@ client.setTlsConfig(tls);                       // MUST precede the first reques
 auto resp = client.get("https://secure.example.com/data");   // verifyName = host, kHttpsHostFlags
 ```
 
-`setTlsConfig` throws `std::logic_error` if called after the first request (the transport reads TLS config once). To disable verification for a test endpoint, set `tls.verifyPeer = false` before the first request.
+`setTlsConfig` throws `std::logic_error` once the transport has started, normally at the first request (the transport reads TLS config once). If the transport could not start, for example because of a wrong certificate file, `setTlsConfig` can be called again. To disable verification for a test endpoint, set `tls.verifyPeer = false` before the first request.
 
 ### 6.4 Timeouts and hardening against a slow peer
 
