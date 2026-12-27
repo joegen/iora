@@ -424,7 +424,7 @@ std::uint64_t id = service.scheduleAfter(1s, []() {}); // third exceeds the limi
 - `stop()` first runs `drain(5000)` (the 5 s budget is burned as above), then sets `_running = false` and calls `_thread.join()` on the timer thread itself. The join throws `std::system_error` (`resource_deadlock_would_occur`); `handleError`'s `catch (...)` swallows it and logs "Error handler threw exception". `cleanup()` and the `Stopped` transition are skipped: the service is left with `_running == false`, its fds open, and its state at `Running` (restored by the timed-out internal drain), and the run loop exits when the handler returns. A later `stop()` from any thread then finds `_running` already false, reports success ("Already stopped") and sets `Stopped` without joining the exited thread or running `cleanup()`; destroying the service after that calls `std::terminate`, because its `std::thread` member is still joinable (both observed in a scratch build against this header).
 - Destroying the service (for example releasing the last `shared_ptr` to it) runs `~TimerService()`, which calls `stop()`. The same `std::system_error` escapes the implicitly `noexcept` destructor, so the process calls `std::terminate` before `handleError`'s `catch (...)` is reached.
 
-Handlers on other threads (a rejection, a `poke()` failure, a failed `start()`) are not on the timer thread, so these restrictions do not apply to them.
+Handlers on other threads (a rejection, a `poke()` failure, a failed `start()`) are not on the timer thread, so these restrictions do not apply to them. One rule holds for a failed `start()`: its handler must not call `start()` and must not destroy the service. Do that after `start()` has returned.
 
 ### 4.8 Anti-patterns
 
@@ -514,7 +514,7 @@ stateDiagram-v2
 
 | Method | Precondition | Effect |
 |---|---|---|
-| `start()` | `Created` or `Reset` | From `Created` (auto-started) it is a success no-op; from `Reset` it re-runs `initialize()` (new fds + thread). If a system call fails or no thread is free, it returns a failed result, stays `Reset`, leaves no descriptor open, and can be called again. |
+| `start()` | `Created` or `Reset` | From `Created` (auto-started) it is a success no-op; from `Reset` it re-runs `initialize()` (new fds + thread). If a system call fails or no thread is free, it returns a failed result, stays `Reset`, leaves no descriptor open, and can be called again. It throws only if a step after the thread start fails, for example a logger that throws; the thread runs then. |
 | `drain(timeoutMs = 30000)` | `Running` | Stops accepting; cancels all active periodic timers (both budgets), plus far-future one-shots when `timeoutMs > 0`; waits on `_drainCV`; on a genuine timeout (run loop alive) restores `Running`. `timeoutMs == 0` waits indefinitely but still terminates (periodics cancelled); a concurrent `stop()`/error-exit releases it via the `_runLoopExited` escape (`success == false`). |
 | `stop()` | not `Stopped`/`Reset` | Drains 5s if `Running`, flips `_running`, joins the thread, closes fds -> `Stopped`. |
 | `reset()` | `Stopped` | Clears all timer maps/heap and `_nextId`; resets stats -> `Reset`. |

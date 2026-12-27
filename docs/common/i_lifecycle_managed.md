@@ -39,7 +39,7 @@ This guide covers `iora::common::ILifecycleManaged`, the abstract interface for 
 - `DrainStats` -- `inFlightAtStart`, `remaining`, `cancelled`, `completed` (`:30-43`).
 - `lifecycleStateToString(LifecycleState)` -- the state name as a `const char *` (`:166-183`).
 
-**Technical impact.** The interface has no data and no behavior; a component opts in by inheriting it. Transitions report outcome through `LifecycleResult` rather than exceptions (the header still permits `start()` to throw, and `ThreadPool` can; see the API table), so a caller can drain a set of components and collect per-component statistics.
+**Technical impact.** The interface has no data and no behavior; a component opts in by inheriting it. Transitions report outcome through `LifecycleResult` rather than exceptions (the header still permits `start()` to throw, and both implementers can, `TimerService` only if a step after its thread start fails; see the API table), so a caller can drain a set of components and collect per-component statistics.
 
 ---
 
@@ -64,24 +64,24 @@ The interface does not enforce transitions; each implementer guards its own. Ver
 
 | Aspect | `ThreadPool` | `TimerService` |
 |---|---|---|
-| State after construction | `Running` (the constructor starts workers, `thread_pool.hpp:203`) | `Running` (the constructor calls `initialize()`, which sets `Running`, `timer.hpp:1096`) |
+| State after construction | `Running` (the constructor starts workers, `thread_pool.hpp:203`) | `Running` (the constructor calls `initialize()`, which sets `Running`) |
 | `start()` from `Running` or `Created` | success, "Already running" (`:419-436`) | success, "Already running" (`timer.hpp:630-646`) |
 | `start()` from `Reset` | restarts to `Running`; on a worker-spawn failure it joins the spawned workers, stays `Reset` and rethrows (`:438-461`) | restarts to `Running`; when no thread is free or a system call fails, it stays `Reset` and returns a failed result |
-| `drain()` valid from | `Running` only (`:493`) | `Running` only (CAS, `:681`) |
-| `drain(0)` | waits up to **one hour** (`:510-511`) | waits with no deadline (`:805-807`) |
-| State after a drain **timeout** | stays `Draining`, `success == false` (`:525`); `drain()` cannot be retried from `Draining` (`:493`) | back to `Running` (CAS `Draining -> Running`, `:850-859`) if the run loop had not exited when the timeout was observed and no concurrent `stop()` moved the state on; otherwise it stays where it is |
-| `stop()` valid from | `Running` or `Draining` (`:557`) | anything except `Stopped`/`Reset` (`:888`) |
-| `stop()` from `Running` | drains first with a fixed **30 s** budget (`:569`) | drains first with a fixed **5 s** budget (`:897`) |
+| `drain()` valid from | `Running` only (`:493`) | `Running` only (CAS) |
+| `drain(0)` | waits up to **one hour** (`:510-511`) | waits with no deadline |
+| State after a drain **timeout** | stays `Draining`, `success == false` (`:525`); `drain()` cannot be retried from `Draining` (`:493`) | back to `Running` (CAS `Draining -> Running`) if the run loop had not exited when the timeout was observed and no concurrent `stop()` moved the state on; otherwise it stays where it is |
+| `stop()` valid from | `Running` or `Draining` (`:557`) | anything except `Stopped`/`Reset` |
+| `stop()` from `Running` | drains first with a fixed **30 s** budget (`:569`) | drains first with a fixed **5 s** budget |
 | `stop()` from `Draining` | **no wait**: if anything is still in flight it force-detaches immediately (`:566-590`) | proceeds to stop |
-| `stop()` when work is still in flight | force-detaches the workers and returns `success == false`, `Stopped`; the pool is then **terminally detached**: `start()`, `stop()` and `reset()` refuse from then on (`:576-590`, `refuseIfDetached` `:818`) | proceeds (from `Running`, after logging a warning that its drain failed) to join its run-loop thread, which waits for any executing callback **without a bound**; the loop's final pass still fires timers already due, and timers not yet due are abandoned; returns `success == true` (`:895-920`) |
-| Resources after `stop()` | kept (released by `reset()`) | **released**: `stop()` calls `cleanup()`, which closes its epoll/timer/event fds (`:916`, `:1130-1147`) -- contrary to the contract |
-| `reset()` valid from | `Stopped` only (`:621`); refused if terminally detached (`:615`) | `Stopped` only (`:938`) |
+| `stop()` when work is still in flight | force-detaches the workers and returns `success == false`, `Stopped`; the pool is then **terminally detached**: `start()`, `stop()` and `reset()` refuse from then on (`:576-590`, `refuseIfDetached` `:818`) | proceeds (from `Running`, after logging a warning that its drain failed) to join its run-loop thread, which waits for any executing callback **without a bound**; the loop's final pass still fires timers already due, and timers not yet due are abandoned; returns `success == true` |
+| Resources after `stop()` | kept (released by `reset()`) | **released**: `stop()` calls `cleanup()`, which closes its epoll/timer/event fds -- contrary to the contract |
+| `reset()` valid from | `Stopped` only (`:621`); refused if terminally detached (`:615`) | `Stopped` only |
 
-In practice `Created` is never observed on either implementer: both constructors go straight to `Running`. `getState()` reads an atomic and `getInFlightCount()` is a snapshot taken under the component's mutex (ThreadPool: queued + busy tasks, `thread_pool.hpp:678-683`; TimerService: non-cancelled timer records, `timer.hpp:971-992`), both safe to call from any thread while a transition is in progress.
+In practice `Created` is never observed on either implementer: both constructors go straight to `Running`. `getState()` reads an atomic and `getInFlightCount()` is a snapshot taken under the component's mutex (ThreadPool: queued + busy tasks, `thread_pool.hpp:678-683`; TimerService: non-cancelled timer records), both safe to call from any thread while a transition is in progress.
 
 ### `DrainStats` semantics
 
-`inFlightAtStart` is the `getInFlightCount()` snapshot when the drain began; `remaining` is the count still in flight when it returned; `cancelled` counts work the drain deliberately cancelled (the timer service cancels periodic and far-future one-shot timers; the thread pool never cancels, so it reports `0`); `completed` is what finished normally. In both implementers `LifecycleResult::drainStats` is set only by `drain()` (`thread_pool.hpp:521-533`, `timer.hpp:838`); `stop()` results carry no stats, even when `stop()` drains internally.
+`inFlightAtStart` is the `getInFlightCount()` snapshot when the drain began; `remaining` is the count still in flight when it returned; `cancelled` counts work the drain deliberately cancelled (the timer service cancels periodic and far-future one-shot timers; the thread pool never cancels, so it reports `0`); `completed` is what finished normally. In both implementers `LifecycleResult::drainStats` is set only by `drain()` (`thread_pool.hpp:521-533`, `TimerService::drain()`); `stop()` results carry no stats, even when `stop()` drains internally.
 
 ### Usage
 
@@ -196,7 +196,7 @@ private:
 The header itself has no state and no synchronization. The contract comment says "all methods are thread-safe unless documented otherwise" (`i_lifecycle_managed.hpp:78`): it is the implementer's obligation. `getState()` and `getInFlightCount()` are safe from any thread on both implementers (an atomic load, and a snapshot under the component's mutex). The transitions differ:
 
 - **ThreadPool** serializes `start`/`drain`/`stop`/`reset` and the public `shutdown()` under `_lifecycleMutex` (lock order `_lifecycleMutex -> _mutex`), so a call blocks while another is in progress: a `stop()` meant to abort a stuck `drain()` waits until that drain returns (up to its timeout, one hour for `0`), and every call waits behind a `shutdown()` that is joining a stuck task (without a bound). A `shutdown()` returns only after every worker the pool still owns has been joined. Workers that a forced `stop()` detached are not waited for (see below). Each of these entry points first refuses a caller that is one of the pool's own workers, before locking, so a pool task can never wait on that lock. The destructor is not serialized: destroying a pool while another thread still uses it is the caller's undefined behavior.
-- **TimerService** has no lifecycle mutex. Only `drain()` gates its state change on a compare-and-swap (`timer.hpp:681`); `stop()`'s compare-and-swap on `_running` (`:906`) merely picks which caller joins and cleans up, and a losing concurrent `stop()` reports `Stopped` before that teardown has finished (TS-2); `start()` and `reset()` are unguarded (TS-1). Concurrent transitions are therefore **not** safe today: call its transitions from one thread. Its `stop()` and destructor join the run-loop thread without a bound (TS-8).
+- **TimerService** has no lifecycle mutex. Only `drain()` gates its state change on a compare-and-swap; `stop()`'s compare-and-swap on `_running` merely picks which caller joins and cleans up, and a losing concurrent `stop()` reports `Stopped` before that teardown has finished (TS-2); `start()` and `reset()` are unguarded (TS-1). Concurrent transitions are therefore **not** safe today: call its transitions from one thread. Its `stop()` and destructor join the run-loop thread without a bound (TS-8).
 - **ThreadPool's `stop()` normally force-detaches rather than hanging, but it is not strictly bounded:** it first waits for any transition in progress (up to an hour behind `drain(0)`; without a bound behind a `shutdown()` that is joining a stuck task). Its destructor (in `IMMEDIATE` mode; `DETACHED` detaches in Phase 4) and `shutdown()` (always, in both modes) join without a bound when a task is stuck. After a forced detach the destructor does **not** wait for the detached workers, which still reference the pool: destroying the pool while a stuck task is still running is undefined behavior (see [`../core/thread_pool.md`](../core/thread_pool.md); tracked in `tasks/iora/backlog/2026-09-10-8_threadpool-detached-worker-shared-control-block-teardown_P2.json`). Keep such a pool alive.
 
 `LifecycleResult` and `DrainStats` are plain value types returned by copy, so a result can be passed between threads freely.
@@ -263,7 +263,7 @@ inline const char *lifecycleStateToString(LifecycleState state) noexcept;
 
 | Member | Notes |
 |---|---|
-| `start()` | `Created`/`Reset` -> `Running`; may throw: `ThreadPool` on a worker-spawn failure (after rolling back to `Reset`). `TimerService` returns a failed result when no thread is free or a system call fails, and stays `Reset` |
+| `start()` | `Created`/`Reset` -> `Running`; may throw: `ThreadPool` on a worker-spawn failure (after rolling back to `Reset`). `TimerService` returns a failed result when no thread is free or a system call fails, and stays `Reset`; it throws only if a step after the thread start fails, for example a logger that throws (the thread runs then) |
 | `drain(timeoutMs)` | `Running` -> `Draining`; blocks; `0` = no timeout per the contract (ThreadPool caps at one hour); state after a timeout is implementer-defined |
 | `stop()` | `Running`/`Draining` -> `Stopped`; exits loops/threads; keeps resources per the contract (TimerService releases its fds) |
 | `reset()` | `Stopped` -> `Reset`; releases resources |
@@ -294,7 +294,7 @@ inline const char *lifecycleStateToString(LifecycleState state) noexcept;
 - **The state machine is not enforced by the interface.** Each implementer checks its own preconditions and outcomes, and they differ (see the implementer table).
 - **Known implementer gaps.** The implementers do not fully meet this contract today. The defects are tracked, and the implementer guides ([`../core/thread_pool.md`](../core/thread_pool.md), [`../core/timer.md`](../core/timer.md)) own their details:
   - ThreadPool -- the gaps tracked in `tasks/iora/completed/2026-09-24-6_threadpool-lifecycle-gaps_P0.json` are fixed, with three deliberate outcomes kept: `stop()` from `Draining` still gives no extra grace (intended; see the implementer table), `drain(0)` stays capped at one hour (see the implementer table), and destroying the pool from one of its own workers terminates the process instead of being supported (real support is tracked in `tasks/iora/backlog/2026-09-10-8_threadpool-detached-worker-shared-control-block-teardown_P2.json`).
-  - TimerService -- `tasks/iora/backlog/2026-09-24-5_timerservice-concurrent-lifecycle-transitions_P0.json` (TS-1..TS-9) and `tasks/iora/ongoing/2026-09-13-5_timerservice-stop-join-on-self_P0.json`: concurrent transitions; `stop()` releasing resources; `drain(0)` from a callback deadlocking; `stop()` or destruction from a callback self-joining; fd leaks on `initialize()` failures; `reset()` recycling timer IDs; the unbounded join in `stop()`; a drain-timeout restore that is not atomic with the run-loop-exit check.
+  - TimerService -- `tasks/iora/backlog/2026-09-24-5_timerservice-concurrent-lifecycle-transitions_P1.json` (TS-1..TS-9; TS-5 and TS-7 are fixed by `2026-12-27-4`) and `tasks/iora/ongoing/2026-09-13-5_timerservice-stop-join-on-self_P1.json`: concurrent transitions; `stop()` releasing resources; `drain(0)` from a callback deadlocking; `stop()` or destruction from a callback self-joining; `reset()` recycling timer IDs; the unbounded join in `stop()`; a drain-timeout restore that is not atomic with the run-loop-exit check.
 - **ThreadPool can become terminally detached.** A `stop()` that cannot quiesce force-detaches its workers; the pool can never be restarted (`thread_pool.hpp:576-590`, `:818`), and it must not be destroyed while the detached task is still running (undefined behavior; see the Thread Safety Model).
 - **Naming.** `LifecycleState::Reset` is named after the action that produces it ("has been reset"), and `LifecycleResult::newState` is the *current* state even when the transition failed and nothing changed.
 - **`Created` is effectively unused.** Both implementers are `Running` on construction, so a caller cannot construct-then-start.
