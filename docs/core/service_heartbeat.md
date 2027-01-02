@@ -131,7 +131,7 @@ The real file is one line.
 | `active_work` | A whole number, or `null` when it is not known |
 | `numbers` | The good entries, at most 500 |
 
-All times that end with `_ms` are whole milliseconds of `std::chrono::steady_clock`, on Linux `CLOCK_MONOTONIC`. Another process on the same kernel has the same clock, so it can compute the age of the file.
+All times that end with `_ms` are whole milliseconds of `std::chrono::steady_clock`, on Linux `CLOCK_MONOTONIC`. Another process on the same kernel, in the same time namespace, has the same clock, so it can compute the age of the file.
 
 The state is `maintenance` only when the end is later than `written_ms`. So a source that needs some time can never produce a file whose maintenance is over already.
 
@@ -148,7 +148,7 @@ Each entry is checked before the write. A bad one is a mistake in the program. I
 | Label value | 1 to 128 printable ASCII characters without `"` and `\` |
 | All entries | The same name with the same labels only once. One name is always a counter or always a gauge |
 
-Each bad name gives one log line in the life of the object, and there are at most 500 such lines.
+Each name with a bad entry gives one log line in the life of the object, with the first fault. Later faults under the same name are not logged. There are at most 500 such lines.
 
 `active_work` above 2^53 is written as `null`, with one log line.
 
@@ -176,10 +176,15 @@ An order counts only when all of this holds:
 - `format` is 1 and `order` is `maintenance`.
 - `for_started_ms` is the `started_ms` of this start. So an old order never reaches a new process.
 - `valid_until_ms` is later than now, and at most 60 seconds later.
+- The three numbers are written without a decimal point.
 
 Everything else means "no maintenance", without a log line. Keys that are not known are ignored. Opening the file never waits.
 
-The sink is called in every round: with the end, or with nothing. To keep a maintenance going, the other program writes a new order with a later end before the old one is over.
+The sink is called in every round before the source: with the end, or with nothing. When it throws, the source is not called in this round and no file is written.
+
+Keep the end that the sink gets, and compare it with the clock at each use. No call comes when the end is reached, and none after `stop()`. Other threads that read the end need an atomic or a lock.
+
+To keep a maintenance going, the other program writes a new order with a later end. The file is read only once in each round, so write the new order clearly more than 10 seconds before the old end: for example every 10 seconds, with an end 45 seconds ahead. Replace the file with one `rename`, because a part of a file means "no maintenance".
 
 ---
 
@@ -266,7 +271,6 @@ int main()
     {
       iora::core::HeartbeatContent content;
       content.maintenanceUntil = maintenance.end();
-      content.activeWork = 0;
       return content;
     },
     [&](std::optional<Maintenance::Time> end) { maintenance.set(end); });
@@ -301,6 +305,7 @@ Without the cast the value would be a counter, and the entry would be left out b
 - Do NOT keep only "maintenance: yes or no" from the sink. No call comes at the end itself, and none after `stop()`. Keep the end and compare it with the clock.
 - Do NOT call another program in the source or the sink without a time limit. `stop()` and the destructor wait for the running round.
 - Do NOT hold a lock that the source, the sink or a log handler takes while you call `stop()` or destroy the object.
+- Do NOT let the object run until `main()` has returned. Call `stop()` or destroy it before, also when the object is static.
 - Do NOT call `stop()` or the destructor from the source, the sink or a log handler. That ends the process.
 - Do NOT give `active_work` as 0 when it is not known. Leave it empty. A reader may take 0 as "a stop loses nothing".
 
@@ -347,7 +352,7 @@ A round that needs longer than 10 s is followed by the next one at once. Lost ro
 |---|---|---|
 | `start()`, `stop()`, destructor | One thread at a time, by the user | `stop()` may be called twice and without `start()` |
 | `_stop` | `_mutex` | The only value that `_mutex` guards. It is not held during a round |
-| `ContentSource`, `OrderSink` | None | Called on the own thread, without a lock of this class, never after `stop()` has returned |
+| `ContentSource`, `OrderSink` | None | Called on the own thread, the sink first, without a lock of this class, never after `stop()` has returned |
 | `_identity` | Order of `start()` and the thread | Written only while no thread runs |
 | The state for the log | None | Only the own thread uses it |
 | The files | One writer and a `rename` | No lock file |
@@ -362,10 +367,10 @@ Each `start()` makes at least one round, also when `stop()` comes at once.
 
 | Parameter | Default | Valid | Notes |
 |---|---|---|---|
-| `Config::folder` | none | A folder with `from-service` and, for orders, `to-service` | It is not checked in the constructor. A missing folder gives a round that fails |
+| `Config::folder` | none | A folder with `from-service` and, for orders, `to-service` | It is not checked in the constructor. Without `from-service` each round fails. Without `to-service` there is no maintenance, and no log line says so |
 | `Config::name` | none | `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` | Else the constructor throws `std::invalid_argument` |
 | `Config::version` | none | 1 to 100 printable ASCII characters | Else the file says `not known` |
-| `content` | none | A callable | Needed |
+| `content` | none | A callable | Needed. It is not checked: when it is empty, every round fails |
 | `order` | empty | A callable or empty | Empty: no order file is read |
 | `interval` | `INTERVAL` = 10,000 ms | | Only for tests. Readers expect 10 s |
 
