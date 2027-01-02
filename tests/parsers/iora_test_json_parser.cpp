@@ -14,6 +14,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -731,6 +732,19 @@ TEST_CASE("JSON Parser - Error Recovery", "[json][errors]")
       }
 
       REQUIRE(threwException);
+    }
+  }
+
+  SECTION("a text that is cut at any place")
+  {
+    const std::string_view text = R"({"a":1,"b":{"c":[true,null,"x\u0041"]},"d":-1.5e3})";
+    CHECK(Json::parse(text).ok);
+    for (std::size_t size = 0; size < text.size(); ++size)
+    {
+      CAPTURE(size);
+      const auto result = Json::parse(text.substr(0, size));
+      CHECK_FALSE(result.ok);
+      CHECK(result.error.where.offset <= size);
     }
   }
 }
