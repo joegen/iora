@@ -8,7 +8,8 @@
 #pragma once
 
 /// @file service_heartbeat.hpp
-/// @brief A file that tells another program on the same machine that this service lives.
+/// @brief A file that tells another program on the same machine that this service lives, and a file
+/// with which that program can order maintenance.
 ///
 /// Needs std::to_chars for double (g++ 11 or newer). iora.hpp does not include this header.
 
@@ -80,6 +81,7 @@ namespace detail
 constexpr std::uint64_t HEARTBEAT_MAX_INTEGER = std::uint64_t{1} << 53;
 constexpr std::size_t HEARTBEAT_MAX_NUMBERS = 500;
 constexpr std::size_t HEARTBEAT_MAX_BYTES = 65536;
+constexpr std::int64_t HEARTBEAT_MAX_ORDER_MS = 60000;
 
 inline bool isPrintableAscii(char c) { return c >= ' ' && c <= '~'; }
 
@@ -168,6 +170,37 @@ inline std::string heartbeatGaugeText(double value)
 inline std::int64_t toMilliseconds(std::chrono::steady_clock::time_point time)
 {
   return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+}
+
+/// \brief The end of the maintenance that an order file asks for, or nothing.
+///
+/// An order counts only for the process that took \p startedMs, and only when it ends after
+/// \p nowMs and at most 60 s later. Everything else means: no maintenance.
+inline std::optional<std::int64_t> orderedMaintenanceEnd(std::string_view text,
+                                                         std::int64_t startedMs, std::int64_t nowMs)
+{
+  const auto parsed = parsers::Json::parse(text);
+  if (!parsed.ok)
+  {
+    return std::nullopt;
+  }
+  const parsers::Json &order = parsed.value;
+  const parsers::Json &format = order["format"];
+  const parsers::Json &word = order["order"];
+  const parsers::Json &started = order["for_started_ms"];
+  const parsers::Json &until = order["valid_until_ms"];
+  if (!format.isInt() || format.getInt() != 1 || !word.isString() ||
+      word.getString() != "maintenance" || !started.isInt() || started.getInt() != startedMs ||
+      !until.isInt())
+  {
+    return std::nullopt;
+  }
+  const std::int64_t untilMs = until.getInt();
+  if (untilMs <= nowMs || untilMs - nowMs > HEARTBEAT_MAX_ORDER_MS)
+  {
+    return std::nullopt;
+  }
+  return untilMs;
 }
 
 /// What does not change between two rounds of one start().
@@ -319,6 +352,44 @@ inline void replaceFile(const std::string &folder, const std::string &name, cons
   }
 }
 
+/// \brief The text of a normal file of at most 65,536 bytes, or nothing. Never waits: a pipe or a
+/// link is no normal file.
+inline std::optional<std::string> readSmallFile(const std::string &path)
+{
+  std::string text(HEARTBEAT_MAX_BYTES + 1, '\0');
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0)
+  {
+    return std::nullopt;
+  }
+  struct stat info{};
+  bool good = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+  std::size_t size = 0;
+  while (good && size < text.size())
+  {
+    const ssize_t got = ::read(fd, &text[size], text.size() - size);
+    if (got == 0)
+    {
+      break;
+    }
+    if (got > 0)
+    {
+      size += static_cast<std::size_t>(got);
+    }
+    else
+    {
+      good = errno == EINTR;
+    }
+  }
+  ::close(fd);
+  if (!good || size > HEARTBEAT_MAX_BYTES)
+  {
+    return std::nullopt;
+  }
+  text.resize(size);
+  return text;
+}
+
 } // namespace detail
 
 /// \brief Writes <folder>/from-service/heartbeat.json every 10 seconds, on its own thread.
@@ -327,6 +398,9 @@ inline void replaceFile(const std::string &folder, const std::string &name, cons
 /// it has, and its numbers. Another program reads the file and judges its age. Put the folder on a
 /// file system in memory. This class makes no folder.
 ///
+/// With an order sink each round first reads <folder>/to-service/order.json. That program writes it
+/// to ask for maintenance, which ends by itself. A missing or wrong order means: no maintenance.
+///
 /// A round without a file is logged once when it begins and once when a file is written again. The
 /// next round always tries again.
 class ServiceHeartbeat
@@ -334,8 +408,9 @@ class ServiceHeartbeat
 public:
   struct Config
   {
-    /// The folder that has the sub folder from-service. Only one running ServiceHeartbeat may use
-    /// it, in this process and in all others: two of them would write into the same new file.
+    /// The folder that has the sub folders from-service and, for orders, to-service. Only one
+    /// running ServiceHeartbeat may use it, in this process and in all others: two of them would
+    /// write into the same new file.
     std::string folder;
     /// [A-Za-z0-9][A-Za-z0-9_-]{0,63}
     std::string name;
@@ -348,13 +423,20 @@ public:
   /// destructor wait for it: a source that asks another program needs a time limit.
   using ContentSource = std::function<HeartbeatContent()>;
 
+  /// Called once in each round before the source, on the same thread and without a lock, with the
+  /// end of the ordered maintenance or with nothing: no maintenance. When it throws, this round
+  /// writes no file. The rules of ContentSource hold for it too.
+  using OrderSink = std::function<void(std::optional<std::chrono::steady_clock::time_point>)>;
+
   static constexpr std::chrono::milliseconds INTERVAL{10000};
 
+  /// \param order may be empty: then no order file is read
   /// \param interval only for tests: readers expect INTERVAL
   /// \throws std::invalid_argument when config.name is not valid
-  ServiceHeartbeat(Config config, ContentSource content,
+  ServiceHeartbeat(Config config, ContentSource content, OrderSink order = {},
                    std::chrono::milliseconds interval = INTERVAL)
-      : _folder(std::move(config.folder)), _content(std::move(content)), _interval(interval)
+      : _folder(std::move(config.folder)), _content(std::move(content)), _order(std::move(order)),
+        _interval(interval)
   {
     if (!detail::isHeartbeatServiceName(config.name))
     {
@@ -375,7 +457,8 @@ public:
   /// \brief Starts the thread. The first round begins at once; each start() makes at least one.
   ///
   /// Each start() has its own started_ms in the file. start() and stop() are called by one thread
-  /// at a time. All that the source uses must live until stop() has returned.
+  /// at a time. All that the source and the sink use must live until stop() has
+  /// returned.
   /// \throws std::logic_error when it runs already
   /// \throws std::system_error when the thread cannot be made; start() may be called again
   void start()
@@ -400,9 +483,8 @@ public:
   /// \brief Waits for the running round and ends the thread. The last file stays where it is.
   ///
   /// May be called twice, and without start(). start() may be called again after it. The destructor
-  /// calls it. Do not hold a lock that the source or a log handler takes. Do not call it, or the
-  /// destructor, from the source or a log handler: that ends the process. Call it before main()
-  /// returns.
+  /// calls it. Do not hold a lock that the source, the sink or a log handler takes. Do not call
+  /// it, or the destructor, from one of them: that ends the process. Call it before main() returns.
   void stop() noexcept
   {
     {
@@ -435,6 +517,10 @@ private:
   {
     try
     {
+      if (_order)
+      {
+        _order(readOrder());
+      }
       const HeartbeatContent content = _content();
       const std::int64_t writtenMs = detail::toMilliseconds(std::chrono::steady_clock::now());
       const std::string text =
@@ -456,6 +542,27 @@ private:
     {
       roundFailed("unknown exception");
     }
+  }
+
+  /// An error with the order means no maintenance and never stops the heartbeat.
+  std::optional<std::chrono::steady_clock::time_point> readOrder() const noexcept
+  {
+    try
+    {
+      const auto text = detail::readSmallFile(_folder + "/to-service/order.json");
+      // The clock is read after the file: a file that was just written is never from the future.
+      const std::int64_t nowMs = detail::toMilliseconds(std::chrono::steady_clock::now());
+      const auto untilMs =
+        text ? detail::orderedMaintenanceEnd(*text, _identity.startedMs, nowMs) : std::nullopt;
+      if (untilMs)
+      {
+        return std::chrono::steady_clock::time_point(std::chrono::milliseconds(*untilMs));
+      }
+    }
+    catch (...)
+    {
+    }
+    return std::nullopt;
   }
 
   void roundFailed(const char *reason) noexcept
@@ -498,6 +605,7 @@ private:
 
   const std::string _folder;
   const ContentSource _content;
+  const OrderSink _order;
   const std::chrono::milliseconds _interval;
   detail::HeartbeatIdentity _identity; ///< startedMs is set while no thread runs
 

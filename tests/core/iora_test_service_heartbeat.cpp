@@ -426,7 +426,7 @@ TEST_CASE("T-SF-1 the file: place, rights, times and version", "[heartbeat][file
   const auto utcSeconds = []()
   { return std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()); };
 
-  ServiceHeartbeat heartbeat(folder.config(), []() { return work(7); }, 1h);
+  ServiceHeartbeat heartbeat(folder.config(), []() { return work(7); }, {}, 1h);
   const auto beforeMs = monotonicMs();
   const auto before = utcSeconds();
   heartbeat.start();
@@ -463,7 +463,7 @@ TEST_CASE("T-SF-1 a wrong name is refused, a wrong version is not known", "[hear
   const auto make = [&](const std::string &name, const std::string &version)
   {
     ServiceHeartbeat heartbeat({folder.dir.path(), name, version},
-                               []() { return HeartbeatContent{}; }, 1h);
+                               []() { return HeartbeatContent{}; }, {}, 1h);
     heartbeat.start();
     heartbeat.stop();
     return folder.json();
@@ -500,7 +500,7 @@ TEST_CASE("T-SF-1 the maintenance ends while the source works", "[heartbeat][fil
       rounds.enter();
       return content;
     },
-    0ms);
+    {}, 0ms);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.finish(1));
@@ -526,7 +526,7 @@ TEST_CASE("T-SF-1 a mistake in the numbers gives one line", "[heartbeat][file][l
       rounds.enter();
       return numbers(list);
     },
-    0ms);
+    {}, 0ms);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.finish(3));
@@ -548,7 +548,7 @@ TEST_CASE("T-SF-1 at most 500 lines for bad names", "[heartbeat][file][log]")
   LogLines log;
   const auto list = manyGauges(501, "Bad");
   ServiceHeartbeat heartbeat(
-    folder.config(), [&]() { return numbers(list); }, 1h);
+    folder.config(), [&]() { return numbers(list); }, {}, 1h);
   heartbeat.start();
   heartbeat.stop();
   CHECK(log.count() == 500);
@@ -576,7 +576,7 @@ TEST_CASE("T-SF-2 a reader never sees a part of a file", "[heartbeat][file][whol
       content.numbers = list;
       return content;
     },
-    0ms);
+    {}, 0ms);
 
   std::atomic<bool> stop{false};
   std::string fault;
@@ -641,7 +641,7 @@ TEST_CASE("T-SF-3 a source that throws writes no file", "[heartbeat][file][log]"
       }
       return work(round);
     },
-    0ms);
+    {}, 0ms);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.finish(1));
@@ -667,7 +667,7 @@ TEST_CASE("T-SF-5 a folder that is missing or closed", "[heartbeat][file][log]")
   LogLines log;
   Rounds rounds;
   ServiceHeartbeat heartbeat(
-    folder.config(), [&]() { return work(rounds.enter()); }, 0ms);
+    folder.config(), [&]() { return work(rounds.enter()); }, {}, 0ms);
   const Opener opener{rounds};
 
   SECTION("missing")
@@ -719,7 +719,7 @@ TEST_CASE("T-SF-5 a folder that is full", "[.][full_folder]")
       }
       return content;
     },
-    0ms);
+    {}, 0ms);
   const Opener opener{rounds};
   const auto activeWork = [&]()
   { return Json::parseOrThrow(readFile(file).value_or(""))["active_work"].getInt(); };
@@ -749,7 +749,7 @@ TEST_CASE("T-SF-6 a link in the place of the new file is not followed", "[heartb
   fs::create_symlink(other, folder.from + "/.heartbeat.json.new");
   Rounds rounds;
   ServiceHeartbeat heartbeat(
-    folder.config(), [&]() { return work(rounds.enter()); }, 0ms);
+    folder.config(), [&]() { return work(rounds.enter()); }, {}, 0ms);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.finish(1));
@@ -767,8 +767,12 @@ TEST_CASE("T-SF-6 a link in the place of the new file is not followed", "[heartb
 TEST_CASE("T-SF-4 each start makes one round, also when stop comes at once", "[heartbeat][thread]")
 {
   Logger::setLevel(Logger::Level::Info);
+  const bool withSink = GENERATE(false, true);
+  CAPTURE(withSink);
   ServiceFolder folder;
   int calls = 0; // not atomic: stop() and the destructor must give the order
+  int orders = 0;
+  const ServiceHeartbeat::OrderSink sink = [&](const auto &) { ++orders; };
   std::int64_t lastStarted = 0;
   int wrong = 0;
   for (int i = 0; i < 1000; ++i)
@@ -782,7 +786,7 @@ TEST_CASE("T-SF-4 each start makes one round, also when stop comes at once", "[h
           ++calls;
           return HeartbeatContent{};
         },
-        1h);
+        withSink ? sink : nullptr, 1h);
       heartbeat.start();
       if (i % 2 == 0)
       {
@@ -795,16 +799,22 @@ TEST_CASE("T-SF-4 each start makes one round, also when stop comes at once", "[h
   }
   CHECK(wrong == 0);
   CHECK(calls == 1000);
+  CHECK(orders == (withSink ? 1000 : 0));
 }
 
 TEST_CASE("T-SF-4 stop waits for the running round and leaves the file", "[heartbeat][thread]")
 {
+  const bool inSink = GENERATE(false, true);
+  CAPTURE(inSink);
   ServiceFolder folder;
   Rounds rounds;
   std::atomic<bool> returned{false};
   bool returnedEarly = true;
+  // The round is held in the source or in the sink.
+  const ServiceHeartbeat::OrderSink sink = [&](const auto &) { rounds.enter(); };
   ServiceHeartbeat heartbeat(
-    folder.config(), [&]() { return work(rounds.enter()); }, 1h);
+    folder.config(), [&]() { return work(inSink ? 1 : rounds.enter()); }, inSink ? sink : nullptr,
+    1h);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.awaitEntered(1));
@@ -828,9 +838,13 @@ TEST_CASE("T-SF-4 stop waits for the running round and leaves the file", "[heart
 TEST_CASE("T-SF-4 the source is not called after stop", "[heartbeat][thread]")
 {
   Logger::setLevel(Logger::Level::Info);
+  const bool withSink = GENERATE(false, true);
+  CAPTURE(withSink);
   ServiceFolder folder;
   for (int i = 0; i < 50; ++i)
   {
+    int orders = 0;
+    const ServiceHeartbeat::OrderSink sink = [&](const auto &) { ++orders; };
     int calls = 0; // not atomic: only the thread uses it until stop() has returned
     std::atomic<bool> enough{false};
     ServiceHeartbeat heartbeat(
@@ -840,12 +854,13 @@ TEST_CASE("T-SF-4 the source is not called after stop", "[heartbeat][thread]")
         enough = ++calls >= 3;
         return HeartbeatContent{};
       },
-      0ms);
+      withSink ? sink : nullptr, 0ms);
     heartbeat.start();
     REQUIRE(iora::test::yieldUntil([&]() { return enough.load(); }));
     heartbeat.stop();
     const int after = ++calls;
     REQUIRE(after >= 4);
+    REQUIRE(++orders == (withSink ? after : 1));
   }
 }
 
@@ -861,7 +876,7 @@ TEST_CASE("T-SF-4 a late round begins at once and none is made up", "[heartbeat]
       begin = std::chrono::steady_clock::now();
       return work(rounds.enter());
     },
-    50ms);
+    {}, 50ms);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.awaitEntered(1));
@@ -885,7 +900,7 @@ TEST_CASE("T-SF-4 start and stop in any order", "[heartbeat][thread]")
   ServiceFolder folder;
   Rounds rounds;
   ServiceHeartbeat heartbeat(
-    folder.config(), [&]() { return work(rounds.enter()); }, 0ms);
+    folder.config(), [&]() { return work(rounds.enter()); }, {}, 0ms);
   const Opener opener{rounds};
   heartbeat.stop();
   heartbeat.start();
@@ -903,4 +918,181 @@ TEST_CASE("T-SF-4 start and stop in any order", "[heartbeat][thread]")
   heartbeat.stop();
   CHECK(folder.activeWork() > last);
   CHECK(folder.json()["started_ms"].getInt() > started);
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// The order file
+// ═══════════════════════════════════════════════════════════════════
+
+namespace
+{
+
+/// The text of an order; \p more is added as it is.
+std::string orderText(const std::string &forStarted, const std::string &validUntil,
+                      const std::string &more = "", const std::string &format = "1",
+                      const std::string &word = "maintenance")
+{
+  return "{\"format\":" + format + ",\"order\":\"" + word + "\",\"for_started_ms\":" + forStarted +
+         ",\"valid_until_ms\":" + validUntil + more + "}";
+}
+
+/// A heartbeat with a sink. The test changes the order while the source is held; the next round
+/// then calls the sink.
+struct OrderedService
+{
+  using End = std::optional<std::chrono::steady_clock::time_point>;
+
+  ServiceFolder folder;
+  std::string file{folder.dir.filePath("to-service/order.json")};
+  Rounds rounds;
+  std::vector<End> ends; // not atomic: the gate gives the order
+  std::atomic<bool> sinkThrows{false};
+  int round{1}; ///< The round whose source is held
+  ServiceHeartbeat heartbeat;
+  Opener opener{rounds};
+
+  OrderedService()
+      : heartbeat(
+          folder.config(), [this]() { return work(rounds.enter()); },
+          [this](const End &end)
+          {
+            ends.push_back(end);
+            if (sinkThrows)
+            {
+              throw std::runtime_error("broken sink");
+            }
+          },
+          0ms)
+  {
+    fs::create_directory(folder.dir.filePath("to-service"));
+    heartbeat.start();
+    REQUIRE(rounds.awaitEntered(1));
+    next();
+  }
+
+  /// Ends the held round and waits for the next one. Returns what its sink call got.
+  End next()
+  {
+    REQUIRE(rounds.finish(round));
+    ++round;
+    return ends.back();
+  }
+
+  std::string started() const { return std::to_string(folder.json()["started_ms"].getInt()); }
+
+  void order(const std::string &text) const { std::ofstream(file, std::ios::binary) << text; }
+};
+
+} // namespace
+
+TEST_CASE("T-SF-7 which orders count", "[heartbeat][order]")
+{
+  const auto end = [](const std::string &text)
+  { return detail::orderedMaintenanceEnd(text, 1000, 50000); };
+  using End = std::optional<std::int64_t>;
+
+  CHECK(end(orderText("1000", "50001")) == End(50001));
+  CHECK(end(orderText("1000", "110000")) == End(110000));
+  CHECK(end(orderText("1000", "60000", ",\"written_utc\":\"x\",\"new\":[1]")) == End(60000));
+
+  const std::vector<std::pair<std::string, std::string>> bad = {
+    {"ends now", orderText("1000", "50000")},
+    {"ended 1 ms ago", orderText("1000", "49999")},
+    {"60,001 ms ahead", orderText("1000", "110001")},
+    {"far away", orderText("1000", "9223372036854775807")},
+    {"long ago", orderText("1000", "-9223372036854775807")},
+    {"format 2", orderText("1000", "60000", "", "2")},
+    {"format as text", orderText("1000", "60000", "", "\"1\"")},
+    {"another word", orderText("1000", "60000", "", "1", "stop")},
+    {"another process", orderText("1001", "60000")},
+    {"end with a point", orderText("1000", "60000.0")},
+    {"start with a point", orderText("1000.0", "60000")},
+    {"no format", "{\"order\":\"maintenance\",\"for_started_ms\":1000,\"valid_until_ms\":60000}"},
+    {"no word", "{\"format\":1,\"for_started_ms\":1000,\"valid_until_ms\":60000}"},
+    {"no start", "{\"format\":1,\"order\":\"maintenance\",\"valid_until_ms\":60000}"},
+    {"no end", "{\"format\":1,\"order\":\"maintenance\",\"for_started_ms\":1000}"},
+    {"empty", ""},
+    {"cut", orderText("1000", "60000").substr(0, 60)},
+    {"no object", "[1]"},
+  };
+  for (const auto &[what, text] : bad)
+  {
+    CAPTURE(what);
+    CHECK_FALSE(end(text));
+  }
+}
+
+TEST_CASE("T-SF-7 the order file", "[heartbeat][order][file]")
+{
+  OrderedService service;
+  CHECK_FALSE(service.ends.front());
+  CHECK_FALSE(service.ends.back());
+  const std::string started = service.started();
+  const std::int64_t untilMs = monotonicMs() + 45000;
+  const std::string good = orderText(started, std::to_string(untilMs));
+  const auto isGood = [&](const OrderedService::End &end) { return end && *end == atMs(untilMs); };
+
+  service.order(good);
+  CHECK(isGood(service.next()));
+  service.order(good.substr(0, good.size() - 1));
+  CHECK_FALSE(service.next());
+  service.order(orderText(std::to_string(std::stoll(started) - 1), std::to_string(untilMs)));
+  CHECK_FALSE(service.next());
+
+  service.order(good + std::string(65536 - good.size(), ' '));
+  CHECK(isGood(service.next()));
+  service.order(good + std::string(65537 - good.size(), ' '));
+  CHECK_FALSE(service.next());
+
+  const std::string other = service.folder.dir.filePath("other");
+  std::ofstream(other) << good;
+  fs::remove(service.file);
+  fs::create_symlink(other, service.file);
+  CHECK_FALSE(service.next());
+
+  fs::remove(service.file);
+  REQUIRE(::mkfifo(service.file.c_str(), 0644) == 0);
+  CHECK_FALSE(service.next());
+
+  fs::remove(service.file);
+  service.order(good);
+  CHECK(isGood(service.next()));
+}
+
+TEST_CASE("T-SF-8 a bad order or a broken sink", "[heartbeat][order][file][log]")
+{
+  LogLines log;
+  OrderedService service;
+  service.order("no order");
+  CHECK_FALSE(service.next());
+  const int withBadOrder = service.round;
+  service.next();
+  CHECK(service.folder.activeWork() == withBadOrder);
+  CHECK(log.count() == 0);
+
+  // The sink of the next round throws, so that round does not ask the source.
+  const int held = service.round;
+  service.sinkThrows = true;
+  service.rounds.release(held);
+  REQUIRE(iora::test::waitFor([&]() { return log.count() == 1; }));
+  CHECK(service.folder.activeWork() == held);
+  CHECK(log.get().front().find("broken sink") != std::string::npos);
+  service.sinkThrows = false;
+  REQUIRE(service.rounds.finish(held));
+  service.round = held + 1;
+  service.next();
+  CHECK(service.folder.activeWork() == held + 1);
+  CHECK(log.count() == 2);
+}
+
+TEST_CASE("T-SF-9 the order goes away", "[heartbeat][order][file]")
+{
+  OrderedService service;
+  service.order(orderText(service.started(), std::to_string(monotonicMs() + 45000)));
+  CHECK(service.next());
+  CHECK(service.next());
+  const auto calls = service.ends.size();
+  fs::remove(service.file);
+  CHECK_FALSE(service.next());
+  CHECK(service.ends.size() == calls + 1);
 }
