@@ -161,6 +161,12 @@
         "core/state_machine.hpp"
       ]
     },
+    "core/service_heartbeat.md": {
+      "area": "core",
+      "headers": [
+        "core/service_heartbeat.hpp"
+      ]
+    },
     "core/signal.md": {
       "area": "core",
       "headers": [

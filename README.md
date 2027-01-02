@@ -142,6 +142,7 @@ Each guide opens with a `Back to index` link to this README. The header-to-guide
 - **Result** (`Result<T, E>`) — monadic success/error value type (ok/err, map/andThen/mapError, ref-qualified accessors) — [`docs/core/result.md`](docs/core/result.md)
 - **StringUtils** — ASCII, locale-independent string helpers (split/trim, case-insensitive compare/hash) — [`docs/core/string_utils.md`](docs/core/string_utils.md)
 - **StateMachine** — builder-configured finite state machine (guards, actions, transition hooks) — [`docs/core/state_machine.md`](docs/core/state_machine.md)
+- **ServiceHeartbeat** — a file that tells other programs on the same machine that a service lives, with its state and numbers, and an order file for maintenance — [`docs/core/service_heartbeat.md`](docs/core/service_heartbeat.md)
 - **Signal** — typed signal/slot with COW slot list, `weak_ptr` auto-disconnect, and `ScopedConnection` RAII — [`docs/core/signal.md`](docs/core/signal.md)
 - **Metrics** (`Counter` / `Gauge` / `Histogram` / `MetricsRegistry`) — lock-free metric observation (shared_mutex registry) with Prometheus / JSON export — [`docs/core/metrics.md`](docs/core/metrics.md)
 - **ConfigLoader** — TOML-backed configuration loader with typed getters and reload — [`docs/core/config_loader.md`](docs/core/config_loader.md)
