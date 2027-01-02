@@ -39,7 +39,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -86,11 +85,6 @@ inline bool isPrintableAscii(char c) { return c >= ' ' && c <= '~'; }
 
 inline bool isLowerOrDigit(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
 
-inline bool startsWith(std::string_view text, std::string_view start)
-{
-  return text.substr(0, start.size()) == start;
-}
-
 /// [A-Za-z0-9][A-Za-z0-9_-]{0,63}
 inline bool isHeartbeatServiceName(std::string_view name)
 {
@@ -106,7 +100,7 @@ inline bool isHeartbeatNumberName(std::string_view name)
   return !name.empty() && name.size() <= 100 && name.front() >= 'a' && name.front() <= 'z' &&
          std::all_of(name.begin(), name.end(),
                      [](char c) { return isLowerOrDigit(c) || c == '_'; }) &&
-         !startsWith(name, "service_");
+         name.rfind("service_", 0) != 0;
 }
 
 inline bool isHeartbeatLabelValue(std::string_view value)
@@ -222,32 +216,27 @@ heartbeatText(const HeartbeatIdentity &identity, std::int64_t writtenMs,
   std::size_t count = 0;
   for (const auto &number : content.numbers)
   {
-    const char *fault = heartbeatNumberFault(number);
-    if (fault == nullptr)
-    {
-      const auto type = typeOfName.emplace(number.name, number.value.index());
-      if (type.first->second != number.value.index())
-      {
-        fault = "the same name as a counter and as a gauge";
-      }
-    }
-    std::string labels;
-    if (fault == nullptr)
-    {
-      auto sorted = number.labels;
-      std::sort(sorted.begin(), sorted.end());
-      for (const auto &[name, value] : sorted)
-      {
-        labels += (labels.empty() ? "\"" : ",\"") + name + "\":\"" + value + "\"";
-      }
-      if (!seen.insert(number.name + "{" + labels).second)
-      {
-        fault = "the same name and labels twice";
-      }
-    }
-    if (fault != nullptr)
+    if (const char *fault = heartbeatNumberFault(number))
     {
       reportFault(number.name, fault);
+      continue;
+    }
+    const std::size_t type = number.value.index();
+    if (typeOfName.emplace(number.name, type).first->second != type)
+    {
+      reportFault(number.name, "the same name as a counter and as a gauge");
+      continue;
+    }
+    auto sorted = number.labels;
+    std::sort(sorted.begin(), sorted.end());
+    std::string labels;
+    for (const auto &[name, value] : sorted)
+    {
+      labels += (labels.empty() ? "\"" : ",\"") + name + "\":\"" + value + "\"";
+    }
+    if (!seen.insert(number.name + "{" + labels).second)
+    {
+      reportFault(number.name, "the same name and labels twice");
       continue;
     }
     if (++count > HEARTBEAT_MAX_NUMBERS)
@@ -287,21 +276,23 @@ inline void replaceFile(const std::string &folder, const std::string &name, cons
 {
   const std::string path = folder + "/" + name;
   const std::string newPath = folder + "/." + name + ".new";
-  const auto fail = [&](const char *step, int error)
+  int fd = ::open(newPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+  // Called directly after the call that failed: it reads errno first.
+  const auto fail = [&](const char *step)
   {
+    const int error = errno;
+    if (fd >= 0)
+    {
+      ::close(fd);
+    }
     ::unlink(newPath.c_str());
     throw std::runtime_error(std::string(step) + " " + newPath + ": " + errnoMessage(error));
   };
-
-  const int fd =
-    ::open(newPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
   if (fd < 0)
   {
-    fail("open", errno);
+    fail("open");
   }
-  const char *step = nullptr;
-  int error = 0;
-  for (std::size_t done = 0; step == nullptr && done < text.size();)
+  for (std::size_t done = 0; done < text.size();)
   {
     const ssize_t written = ::write(fd, text.data() + done, text.size() - done);
     if (written >= 0)
@@ -310,29 +301,21 @@ inline void replaceFile(const std::string &folder, const std::string &name, cons
     }
     else if (errno != EINTR)
     {
-      step = "write";
-      error = errno;
+      fail("write");
     }
   }
   // The umask does not count: another user reads the file.
-  if (step == nullptr && ::fchmod(fd, 0644) != 0)
+  if (::fchmod(fd, 0644) != 0)
   {
-    step = "fchmod";
-    error = errno;
+    fail("fchmod");
   }
-  if (::close(fd) != 0 && step == nullptr)
+  if (::close(std::exchange(fd, -1)) != 0)
   {
-    step = "close";
-    error = errno;
+    fail("close");
   }
-  if (step == nullptr && std::rename(newPath.c_str(), path.c_str()) != 0)
+  if (std::rename(newPath.c_str(), path.c_str()) != 0)
   {
-    step = "rename";
-    error = errno;
-  }
-  if (step != nullptr)
-  {
-    fail(step, error);
+    fail("rename");
   }
 }
 
@@ -351,7 +334,8 @@ class ServiceHeartbeat
 public:
   struct Config
   {
-    /// The folder that has the sub folder from-service.
+    /// The folder that has the sub folder from-service. Only one running ServiceHeartbeat may use
+    /// it, in this process and in all others: two of them would write into the same new file.
     std::string folder;
     /// [A-Za-z0-9][A-Za-z0-9_-]{0,63}
     std::string name;
@@ -360,7 +344,8 @@ public:
   };
 
   /// Called once in each round, on the thread of this object and without a lock. When it throws,
-  /// this round writes no file.
+  /// this round writes no file. It must return after a limited time, because stop() and the
+  /// destructor wait for it: a source that asks another program needs a time limit.
   using ContentSource = std::function<HeartbeatContent()>;
 
   static constexpr std::chrono::milliseconds INTERVAL{10000};
@@ -403,13 +388,12 @@ public:
       std::lock_guard<std::mutex> lock(_mutex);
       _stop = false;
     }
-    // Take the next millisecond, so that two starts never have the same value.
-    const std::int64_t before = detail::toMilliseconds(std::chrono::steady_clock::now());
-    do
-    {
-      std::this_thread::sleep_for(std::chrono::microseconds(100));
-      _identity.startedMs = detail::toMilliseconds(std::chrono::steady_clock::now());
-    } while (_identity.startedMs == before);
+    // Take the next millisecond and wait for it, so that two starts never have the same value.
+    const auto started = std::chrono::time_point_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now()) +
+                         std::chrono::milliseconds(1);
+    std::this_thread::sleep_until(started);
+    _identity.startedMs = detail::toMilliseconds(started);
     _thread = std::thread([this]() { run(); });
   }
 

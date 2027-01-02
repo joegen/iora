@@ -4,6 +4,7 @@
 // A start that fails leaves nothing behind (architecture/iora/failed_thread_start_descriptors.json,
 // rows FT-T1 to FT-T4): TimerService and UdpEngine close their descriptors when a start
 // fails, and the same object can be started again.
+// T-SF-4 (f): a ServiceHeartbeat whose thread cannot be made can be started again too.
 //
 // How a call fails: a helper thread sets a seccomp filter for itself, so the chosen system calls
 // return an error in this thread only. A filter cannot be removed, so each blocked call gets its

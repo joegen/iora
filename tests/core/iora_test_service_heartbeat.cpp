@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -22,7 +23,6 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -154,8 +154,8 @@ private:
   bool _open{false};
 };
 
-/// Opens the gate when a check fails, so that the destructor of the heartbeat can return. Declare it
-/// after the heartbeat.
+/// Opens the gate when a check fails, so that the destructor of the heartbeat can return. Declare
+/// it after the heartbeat.
 struct Opener
 {
   Rounds &rounds;
@@ -217,6 +217,16 @@ HeartbeatNumber counter(const std::string &name, std::uint64_t value = 1)
 
 HeartbeatNumber gauge(const std::string &name, double value = 1.0) { return {name, {}, value}; }
 
+std::vector<HeartbeatNumber> manyGauges(int count, const std::string &prefix = "n")
+{
+  std::vector<HeartbeatNumber> list;
+  for (int i = 0; i < count; ++i)
+  {
+    list.push_back(gauge(prefix + std::to_string(i)));
+  }
+  return list;
+}
+
 using Labels = std::vector<std::pair<std::string, std::string>>;
 
 /// What detail::heartbeatText makes of \p content, with the names that it reports.
@@ -265,12 +275,13 @@ TEST_CASE("T-SF-1 the text has exactly the fields of the contract", "[heartbeat]
   {
     HeartbeatContent content = work(12);
     content.maintenanceUntil = atMs(2001);
-    content.numbers = {{"jobs_done_total", {{"queue", "fast"}, {"kind", "a b"}}, std::uint64_t{1234}},
-                       counter("bytes_total", MAX_INTEGER),
-                       gauge("load", 0.5),
-                       gauge("depth", 3.0),
-                       gauge("tiny", 1e-7),
-                       gauge("huge", 1e300)};
+    content.numbers = {
+      {"jobs_done_total", {{"queue", "fast"}, {"kind", "a b"}}, std::uint64_t{1234}},
+      counter("bytes_total", MAX_INTEGER),
+      gauge("load", 0.5),
+      gauge("depth", 3.0),
+      gauge("tiny", 1e-7),
+      gauge("huge", 1e300)};
     const Made made(content, "v1 \"x\" \\");
     CHECK(made.text ==
           "{\"format\":1,\"name\":\"test-service\",\"version\":\"v1 \\\"x\\\" \\\\\","
@@ -364,44 +375,17 @@ TEST_CASE("T-SF-1 the limits: the last good value and the first bad one", "[hear
   CHECK(Made(content).json()["active_work"].isNull());
   CHECK(Made(content).faults == std::vector<std::string>{"active_work"});
 
-  const auto many = [](int count)
-  {
-    std::vector<HeartbeatNumber> list;
-    for (int i = 0; i < count; ++i)
-    {
-      list.push_back(gauge("n" + std::to_string(i)));
-    }
-    return list;
-  };
-  CHECK(Made(numbers(many(500))).names().size() == 500);
-  CHECK_THROWS_AS(Made(numbers(many(501))), std::length_error);
-  auto withBad = many(500);
+  CHECK(Made(numbers(manyGauges(500))).names().size() == 500);
+  CHECK_THROWS_AS(Made(numbers(manyGauges(501))), std::length_error);
+  auto withBad = manyGauges(500);
   withBad.insert(withBad.begin(), gauge("Bad"));
   CHECK(Made(numbers(withBad)).names().size() == 500);
 
-  // Exactly 65,536 bytes, and one more.
-  HeartbeatContent big;
-  while (Made(big).text.size() + 200 < detail::HEARTBEAT_MAX_BYTES)
-  {
-    big.numbers.push_back(
-      {"n" + std::to_string(big.numbers.size()), {{"a", std::string(100, 'x')}}, 1.0});
-  }
-  const std::size_t missing = detail::HEARTBEAT_MAX_BYTES - Made(big).text.size();
-  auto &labels = big.numbers.front().labels;
-  labels.front().second = "x";
-  std::size_t rest = missing + 99;
-  for (const char *name : {"b", "c", "d"})
-  {
-    rest -= std::string(",\"b\":\"\"").size();
-    labels.push_back({name, ""});
-  }
-  for (std::size_t n = 1; n <= 3; ++n)
-  {
-    labels[n].second = std::string((rest + n - 1) / 3, 'y');
-  }
-  CHECK(Made(big).text.size() == detail::HEARTBEAT_MAX_BYTES);
-  labels.back().second += "y";
-  CHECK_THROWS_AS(Made(big), std::length_error);
+  // The version fills the text: its length is checked by the constructor, not here.
+  constexpr std::size_t MAX_BYTES = 65536;
+  const std::size_t rest = MAX_BYTES - Made(HeartbeatContent{}, "").text.size();
+  CHECK(Made(HeartbeatContent{}, std::string(rest, 'x')).text.size() == MAX_BYTES);
+  CHECK_THROWS_AS(Made(HeartbeatContent{}, std::string(rest + 1, 'x')), std::length_error);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -414,26 +398,41 @@ TEST_CASE("T-SF-1 the file: place, rights, times and version", "[heartbeat][file
   struct Environment
   {
     mode_t mask{::umask(077)};
+    std::optional<std::string> zone;
     Environment()
     {
+      if (const char *old = std::getenv("TZ"))
+      {
+        zone = old;
+      }
       ::setenv("TZ", "XYZ-5", 1);
       ::tzset();
     }
     ~Environment()
     {
       ::umask(mask);
-      ::unsetenv("TZ");
+      if (zone)
+      {
+        ::setenv("TZ", zone->c_str(), 1);
+      }
+      else
+      {
+        ::unsetenv("TZ");
+      }
       ::tzset();
     }
   } environment;
+  // Not std::time(): it can be one tick of the kernel behind the clock of the class.
+  const auto utcSeconds = []()
+  { return std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()); };
 
   ServiceHeartbeat heartbeat(folder.config(), []() { return work(7); }, 1h);
   const auto beforeMs = monotonicMs();
-  const auto before = std::time(nullptr);
+  const auto before = utcSeconds();
   heartbeat.start();
   heartbeat.stop();
   const auto afterMs = monotonicMs();
-  const auto after = std::time(nullptr);
+  const auto after = utcSeconds();
 
   CHECK(folder.entries() == std::set<std::string>{"from-service", "from-service/heartbeat.json"});
   struct stat info{};
@@ -530,24 +529,30 @@ TEST_CASE("T-SF-1 a mistake in the numbers gives one line", "[heartbeat][file][l
     0ms);
   const Opener opener{rounds};
   heartbeat.start();
-  REQUIRE(rounds.finish(1));
-  REQUIRE(rounds.finish(2));
   REQUIRE(rounds.finish(3));
   CHECK(folder.json()["numbers"].getArray().size() == 1);
   REQUIRE(log.count() == 1);
   CHECK(log.get().front().find("'Bad?'") != std::string::npos);
 
   const std::string last = folder.text();
-  list.assign(501, gauge("good"));
-  for (std::size_t i = 0; i < list.size(); ++i)
-  {
-    list[i].name += std::to_string(i);
-  }
-  REQUIRE(rounds.finish(4));
+  list = manyGauges(501);
   REQUIRE(rounds.finish(5));
   CHECK(folder.text() == last);
   REQUIRE(log.count() == 2);
   CHECK(log.get().back().find("500") != std::string::npos);
+}
+
+TEST_CASE("T-SF-1 at most 500 lines for bad names", "[heartbeat][file][log]")
+{
+  ServiceFolder folder;
+  LogLines log;
+  const auto list = manyGauges(501, "Bad");
+  ServiceHeartbeat heartbeat(
+    folder.config(), [&]() { return numbers(list); }, 1h);
+  heartbeat.start();
+  heartbeat.stop();
+  CHECK(log.count() == 500);
+  CHECK(folder.json()["numbers"].getArray().empty());
 }
 
 TEST_CASE("T-SF-2 a reader never sees a part of a file", "[heartbeat][file][whole_file]")
@@ -576,6 +581,7 @@ TEST_CASE("T-SF-2 a reader never sees a part of a file", "[heartbeat][file][whol
   std::atomic<bool> stop{false};
   std::string fault;
   std::size_t smallest = detail::HEARTBEAT_MAX_BYTES;
+  heartbeat.start();
   std::thread reader(
     [&]()
     {
@@ -603,8 +609,8 @@ TEST_CASE("T-SF-2 a reader never sees a part of a file", "[heartbeat][file][whol
         seen.insert(number);
         different = seen.size();
       }
+      stop = true; // after a fault the main thread need not wait
     });
-  heartbeat.start();
   const bool enough = iora::test::waitFor(
     [&]() { return (round >= ROUNDS && different >= 100) || stop; }, 100s);
   stop = true;
@@ -668,8 +674,6 @@ TEST_CASE("T-SF-5 a folder that is missing or closed", "[heartbeat][file][log]")
   {
     fs::remove(folder.from);
     heartbeat.start();
-    REQUIRE(rounds.finish(1));
-    REQUIRE(rounds.finish(2));
     REQUIRE(rounds.finish(3));
     CHECK(folder.entries().empty());
     fs::create_directory(folder.from);
@@ -683,14 +687,11 @@ TEST_CASE("T-SF-5 a folder that is missing or closed", "[heartbeat][file][log]")
     }
     fs::permissions(folder.from, fs::perms(0555));
     heartbeat.start();
-    REQUIRE(rounds.finish(1));
-    REQUIRE(rounds.finish(2));
     REQUIRE(rounds.finish(3));
     CHECK(folder.entries() == std::set<std::string>{"from-service"});
     fs::permissions(folder.from, fs::perms(0755));
   }
   CHECK(log.count() == 1);
-  REQUIRE(rounds.finish(4));
   REQUIRE(rounds.finish(5));
   CHECK(folder.activeWork() == 5);
   CHECK(folder.entries() == std::set<std::string>{"from-service", "from-service/heartbeat.json"});
@@ -704,15 +705,6 @@ TEST_CASE("T-SF-5 a folder that is full", "[.][full_folder]")
   REQUIRE(path != nullptr);
   const std::string from = std::string(path) + "/from-service";
   const std::string file = from + "/heartbeat.json";
-  const auto onlyFile = [&]()
-  {
-    std::vector<std::string> names;
-    for (const auto &entry : fs::directory_iterator(from))
-    {
-      names.push_back(entry.path().filename().string());
-    }
-    return names;
-  };
   LogLines log;
   Rounds rounds;
   ServiceHeartbeat heartbeat(
@@ -721,9 +713,9 @@ TEST_CASE("T-SF-5 a folder that is full", "[.][full_folder]")
     {
       const int round = rounds.enter();
       HeartbeatContent content = work(round);
-      for (int i = 0; round == 1 && i < 100; ++i)
+      if (round == 1)
       {
-        content.numbers.push_back(gauge("n" + std::to_string(i)));
+        content.numbers = manyGauges(100);
       }
       return content;
     },
@@ -734,13 +726,13 @@ TEST_CASE("T-SF-5 a folder that is full", "[.][full_folder]")
 
   heartbeat.start();
   REQUIRE(rounds.finish(1)); // larger than the file system
-  CHECK(onlyFile().empty());
+  CHECK(fs::is_empty(from));
   CHECK(log.count() == 1);
   REQUIRE(rounds.finish(2));
   CHECK(activeWork() == 2);
   CHECK(log.count() == 2);
   REQUIRE(rounds.finish(3)); // the old file holds the only page
-  CHECK(onlyFile() == std::vector<std::string>{"heartbeat.json"});
+  CHECK(std::distance(fs::directory_iterator(from), fs::directory_iterator()) == 1);
   CHECK(activeWork() == 2);
   CHECK(log.count() == 3);
   fs::remove(file);
@@ -831,6 +823,8 @@ TEST_CASE("T-SF-4 stop waits for the running round and leaves the file", "[heart
   CHECK(folder.activeWork() == 1);
 }
 
+// A row for ThreadSanitizer: a call after stop() would be a data race on calls. In a normal build
+// the row with the held source shows that stop() waits.
 TEST_CASE("T-SF-4 the source is not called after stop", "[heartbeat][thread]")
 {
   Logger::setLevel(Logger::Level::Info);
@@ -855,33 +849,35 @@ TEST_CASE("T-SF-4 the source is not called after stop", "[heartbeat][thread]")
   }
 }
 
-TEST_CASE("T-SF-4 lost rounds are not made up", "[heartbeat][thread]")
+TEST_CASE("T-SF-4 a late round begins at once and none is made up", "[heartbeat][thread]")
 {
   ServiceFolder folder;
   Rounds rounds;
-  std::chrono::steady_clock::time_point begin[4];
+  std::chrono::steady_clock::time_point begin; // not atomic: the gate gives the order
   ServiceHeartbeat heartbeat(
     folder.config(),
     [&]()
     {
-      const auto now = std::chrono::steady_clock::now();
-      const int round = rounds.entered() + 1;
-      if (round < 4)
-      {
-        begin[round] = now;
-      }
+      begin = std::chrono::steady_clock::now();
       return work(rounds.enter());
     },
     50ms);
   const Opener opener{rounds};
   heartbeat.start();
   REQUIRE(rounds.awaitEntered(1));
-  std::this_thread::sleep_for(200ms);
-  const auto opened = std::chrono::steady_clock::now();
-  rounds.open();
-  REQUIRE(rounds.awaitEntered(3));
-  heartbeat.stop();
-  CHECK(begin[3] - opened >= 50ms);
+  // One good try is enough, so a stall of the host does no harm. Code that waits 50 ms after the
+  // end of a late round has no good try.
+  bool atOnce = false;
+  for (int round = 1; round < 40 && !atOnce; round += 2)
+  {
+    std::this_thread::sleep_for(200ms);
+    const auto opened = std::chrono::steady_clock::now();
+    REQUIRE(rounds.finish(round));
+    atOnce = begin - opened < 50ms;
+    REQUIRE(rounds.finish(round + 1));
+    REQUIRE(begin - opened >= 50ms);
+  }
+  CHECK(atOnce);
 }
 
 TEST_CASE("T-SF-4 start and stop in any order", "[heartbeat][thread]")
