@@ -184,14 +184,12 @@ inline std::optional<std::int64_t> orderedMaintenanceEnd(std::string_view text,
   {
     return std::nullopt;
   }
+  // These comparisons are also false for another type: 1.0 is not 1.
   const parsers::Json &order = parsed.value;
-  const parsers::Json &format = order["format"];
-  const parsers::Json &word = order["order"];
-  const parsers::Json &started = order["for_started_ms"];
   const parsers::Json &until = order["valid_until_ms"];
-  if (!format.isInt() || format.getInt() != 1 || !word.isString() ||
-      word.getString() != "maintenance" || !started.isInt() || started.getInt() != startedMs ||
-      !until.isInt())
+  const bool forThisProcess = order["format"] == 1 && order["order"] == "maintenance" &&
+                              order["for_started_ms"] == parsers::Json(startedMs);
+  if (!forThisProcess || !until.isInt())
   {
     return std::nullopt;
   }
@@ -356,16 +354,24 @@ inline void replaceFile(const std::string &folder, const std::string &name, cons
 /// link is no normal file.
 inline std::optional<std::string> readSmallFile(const std::string &path)
 {
-  std::string text(HEARTBEAT_MAX_BYTES + 1, '\0');
   const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0)
   {
     return std::nullopt;
   }
+  struct Closer
+  {
+    int fd;
+    ~Closer() { ::close(fd); }
+  } const closer{fd};
   struct stat info{};
-  bool good = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+  if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+  {
+    return std::nullopt;
+  }
+  std::string text(HEARTBEAT_MAX_BYTES + 1, '\0');
   std::size_t size = 0;
-  while (good && size < text.size())
+  while (size < text.size())
   {
     const ssize_t got = ::read(fd, &text[size], text.size() - size);
     if (got == 0)
@@ -376,13 +382,12 @@ inline std::optional<std::string> readSmallFile(const std::string &path)
     {
       size += static_cast<std::size_t>(got);
     }
-    else
+    else if (errno != EINTR)
     {
-      good = errno == EINTR;
+      return std::nullopt;
     }
   }
-  ::close(fd);
-  if (!good || size > HEARTBEAT_MAX_BYTES)
+  if (size > HEARTBEAT_MAX_BYTES)
   {
     return std::nullopt;
   }
@@ -398,8 +403,9 @@ inline std::optional<std::string> readSmallFile(const std::string &path)
 /// it has, and its numbers. Another program reads the file and judges its age. Put the folder on a
 /// file system in memory. This class makes no folder.
 ///
-/// With an order sink each round first reads <folder>/to-service/order.json. That program writes it
-/// to ask for maintenance, which ends by itself. A missing or wrong order means: no maintenance.
+/// With an order sink each round first reads <folder>/to-service/order.json. The other program
+/// writes it to ask for maintenance, which ends by itself. A missing or wrong order means: no
+/// maintenance.
 ///
 /// A round without a file is logged once when it begins and once when a file is written again. The
 /// next round always tries again.
@@ -418,14 +424,18 @@ public:
     std::string version;
   };
 
-  /// Called once in each round, on the thread of this object and without a lock. When it throws,
-  /// this round writes no file. It must return after a limited time, because stop() and the
-  /// destructor wait for it: a source that asks another program needs a time limit.
+  /// Called once in each round, after the sink, on the thread of this object and without a lock.
+  /// Not called in a round whose sink throws. When the source throws, this round writes no file.
+  /// It must return after a limited time, because stop() and the destructor wait for it: a source
+  /// that asks another program needs a time limit.
   using ContentSource = std::function<HeartbeatContent()>;
 
   /// Called once in each round before the source, on the same thread and without a lock, with the
   /// end of the ordered maintenance or with nothing: no maintenance. When it throws, this round
-  /// writes no file. The rules of ContentSource hold for it too.
+  /// writes no file. It must return after a limited time too.
+  ///
+  /// Keep the end itself and compare it with the clock at each use. No call comes when the end is
+  /// reached, and none after stop(). Other threads that read it need an atomic or a lock of yours.
   using OrderSink = std::function<void(std::optional<std::chrono::steady_clock::time_point>)>;
 
   static constexpr std::chrono::milliseconds INTERVAL{10000};
@@ -457,8 +467,7 @@ public:
   /// \brief Starts the thread. The first round begins at once; each start() makes at least one.
   ///
   /// Each start() has its own started_ms in the file. start() and stop() are called by one thread
-  /// at a time. All that the source and the sink use must live until stop() has
-  /// returned.
+  /// at a time. All that the source and the sink use must live until stop() has returned.
   /// \throws std::logic_error when it runs already
   /// \throws std::system_error when the thread cannot be made; start() may be called again
   void start()
@@ -550,7 +559,8 @@ private:
     try
     {
       const auto text = detail::readSmallFile(_folder + "/to-service/order.json");
-      // The clock is read after the file: a file that was just written is never from the future.
+      // The clock is read after the file. With an older time a good order could seem to end more
+      // than 60 s later.
       const std::int64_t nowMs = detail::toMilliseconds(std::chrono::steady_clock::now());
       const auto untilMs =
         text ? detail::orderedMaintenanceEnd(*text, _identity.startedMs, nowMs) : std::nullopt;
