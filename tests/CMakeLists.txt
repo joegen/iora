@@ -185,6 +185,7 @@ set(CORE_TESTS
     core/iora_test_state_machine
     core/iora_test_signal
     core/iora_test_rate_limiter
+    core/iora_test_service_heartbeat
     core/iora_test_timing_wheel
     core/iora_test_timing_wheel_lifecycle
     core/iora_test_timing_wheel_reset_ndebug
@@ -386,6 +387,17 @@ endif()
 # A stop() or a destructor that never returns must fail this test and not stall the run.
 if(IORA_BUILD_NETWORK_TESTS AND TEST network::iora_test_failed_thread_start)
     set_tests_properties(network::iora_test_failed_thread_start PROPERTIES TIMEOUT 60)
+endif()
+
+# A stop() that never returns must fail this test. The full folder needs a file system of its own, so
+# this case runs in a user name space; where the host forbids that, ctest shows 'Skipped'.
+if(TEST core::iora_test_service_heartbeat)
+    set_tests_properties(core::iora_test_service_heartbeat PROPERTIES TIMEOUT 120)
+    add_test(NAME core::iora_test_service_heartbeat_full_folder
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/core/service_heartbeat_full_folder.sh
+            $<TARGET_FILE:iora_test_service_heartbeat>)
+    set_tests_properties(core::iora_test_service_heartbeat_full_folder PROPERTIES
+        TIMEOUT 60 SKIP_RETURN_CODE 77)
 endif()
 
 # The query-id race row runs 200 rounds against a full id table; an endless choose/register loop
@@ -691,6 +703,9 @@ set(IORA_SANITIZED_TEST_TARGETS
 
     # RateLimiterMap auto-cleanup teardown use-after-free (tracker 2026-09-10-15).
     iora_test_rate_limiter
+
+    # ServiceHeartbeat start() and stop() beside its thread (tracker 2027-01-02-5).
+    iora_test_service_heartbeat
 
     # Process-wide session ids and read-before-reset-close (iora 2026-11-18-1).
     iora_test_engine_session_id

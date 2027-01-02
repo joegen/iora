@@ -12,16 +12,19 @@
 #define CATCH_CONFIG_MAIN
 #include <catch2/catch.hpp>
 
+#include "iora/core/service_heartbeat.hpp"
 #include "iora/core/timer.hpp"
 #include "iora/network/detail/udp_engine.hpp"
 #include "iora_test_net_utils.hpp"
 #include "network/tcp_connect_test_fixtures.hpp"
+#include "test_helpers.hpp"
 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -361,4 +364,30 @@ TEST_CASE("FT-T4 a UDP engine whose start fails can be started again",
     3000ms));
   engine.stop();
   CHECK(countOpenFds() == before);
+}
+
+TEST_CASE("T-SF-4 a heartbeat whose thread cannot start can start later",
+          "[heartbeat][failed_start]")
+{
+  iora::test::TempDirManager folder("iora_heartbeat_");
+  std::filesystem::create_directory(folder.filePath("from-service"));
+  const std::string file = folder.filePath("from-service/heartbeat.json");
+  iora::core::ServiceHeartbeat heartbeat({folder.path(), "test-service", "1"},
+                                         []() { return iora::core::HeartbeatContent{}; });
+  const auto outcomes = tryWithoutThreads(
+    [&](std::string &)
+    {
+      heartbeat.start();
+      return false;
+    });
+  for (const auto &o : outcomes)
+  {
+    CHECK(o.systemError);
+  }
+  heartbeat.stop();
+  CHECK_FALSE(std::filesystem::exists(file));
+
+  heartbeat.start();
+  heartbeat.stop();
+  CHECK(std::filesystem::exists(file));
 }
